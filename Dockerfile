@@ -5,14 +5,14 @@
 # Stage 1: build the Expo web export.
 # Metro resolves its transformer assuming a hoisted (npm-style) node_modules;
 # bun's default isolated layout (.bun/) breaks that, so install hoisted here.
-FROM oven/bun:1.3.13 AS web
+FROM oven/bun:1.4.4 AS web
 WORKDIR /repo
 COPY . .
 RUN bun install --linker hoisted
 RUN cd app && bunx --bun expo export --platform web --output-dir dist
 
 # Stage 2: the server, with the web build embedded.
-FROM oven/bun:1.3.13
+FROM oven/bun:1.4.4
 WORKDIR /app
 
 # curl is needed for the platform health check (Coolify execs curl/wget in-container).
