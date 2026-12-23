@@ -1,8 +1,10 @@
 import { z } from 'zod';
+import { TRPCError } from '@trpc/server';
 import { and, asc, count, eq, gt, or, sql } from 'drizzle-orm';
 import { db } from '../db';
 import { entriesTable } from '../schema/entries';
 import { protectedProcedure, router } from '../trpc';
+import { checkRecords, MAX_RECORDS, type PushRecordInput } from './pushRecords';
 
 // Cap the rows returned per pull so a large account can't force the whole dataset
 // into memory in one response. Comfortably larger than a single push batch (500),
@@ -10,45 +12,50 @@ import { protectedProcedure, router } from '../trpc';
 // makes forward progress. The client loops on `hasMore` until drained.
 const PULL_LIMIT = 2000;
 
-// One opaque encrypted cell. cellId is an HMAC the server can match on but not
-// interpret; ciphertext/nonce are AEAD output. updatedAt is the client's logical
-// clock (epoch ms) used for last-write-wins.
-const recordInput = z.object({
-    cellId: z.string().min(1).max(128),
-    ciphertext: z.string().max(4096),
-    nonce: z.string().max(512),
-    deleted: z.boolean().default(false),
-    updatedAt: z.number().int().nonnegative(),
-});
-
 export const entriesRouter = router({
     // Upload encrypted cells. Last-write-wins: an incoming record only overwrites
-    // an existing one when its updatedAt is strictly newer.
+    // an existing one when its updatedAt is strictly newer. Each record is checked
+    // on its own and gets its own result; only the request-level limits (record
+    // count here, body size in index.ts) fail the whole call.
     push: protectedProcedure
-        .input(z.object({ records: z.array(recordInput).min(1).max(500) }))
+        // The type is for the client; checkRecords does the validation.
+        .input(z.object({ records: z.array(z.custom<PushRecordInput>()).min(1).max(MAX_RECORDS) }))
         .mutation(async ({ ctx, input }) => {
-            const rows = input.records.map((r) => ({
-                user_id: ctx.session.userId,
-                cell_id: r.cellId,
-                ciphertext: r.ciphertext,
-                nonce: r.nonce,
-                deleted: r.deleted,
-                updated_at: new Date(r.updatedAt),
-            }));
+            const { rows, results, refusals } = checkRecords(input.records);
+            for (const r of refusals) {
+                console.warn(`[entries.push] refused cell=${JSON.stringify(r.cellId)} reason=${r.reason} ciphertext=${r.ciphertextLength} nonce=${r.nonceLength}`);
+            }
 
-            await db.insert(entriesTable).values(rows).onConflictDoUpdate({
-                target: [entriesTable.user_id, entriesTable.cell_id],
-                set: {
-                    ciphertext: sql`excluded.ciphertext`,
-                    nonce: sql`excluded.nonce`,
-                    deleted: sql`excluded.deleted`,
-                    updated_at: sql`excluded.updated_at`,
-                    received_at: sql`now()`,
-                },
-                setWhere: sql`${entriesTable.updated_at} < excluded.updated_at`,
-            });
+            if (rows.length) {
+                try {
+                    await db.insert(entriesTable).values(rows.map((r) => ({
+                        user_id: ctx.session.userId,
+                        cell_id: r.cellId,
+                        ciphertext: r.ciphertext,
+                        nonce: r.nonce,
+                        deleted: r.deleted,
+                        updated_at: new Date(r.updatedAt),
+                    }))).onConflictDoUpdate({
+                        target: [entriesTable.user_id, entriesTable.cell_id],
+                        set: {
+                            ciphertext: sql`excluded.ciphertext`,
+                            nonce: sql`excluded.nonce`,
+                            deleted: sql`excluded.deleted`,
+                            updated_at: sql`excluded.updated_at`,
+                            received_at: sql`now()`,
+                        },
+                        setWhere: sql`${entriesTable.updated_at} < excluded.updated_at`,
+                    });
+                } catch (e) {
+                    // The driver's error message quotes the query parameters, so it
+                    // must reach neither the log nor the client.
+                    const code = (e as { cause?: { code?: string } }).cause?.code ?? 'unknown';
+                    console.error(`[entries.push] store failed: code=${code} rows=${rows.length}`);
+                    throw new TRPCError({ code: 'INTERNAL_SERVER_ERROR', message: 'Store failed' });
+                }
+            }
 
-            return { ok: true, count: rows.length };
+            return { ok: true, count: rows.length, results };
         }),
 
     // Incremental, paginated sync via a (received_at, id) KEYSET cursor. A single

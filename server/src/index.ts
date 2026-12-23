@@ -1,6 +1,7 @@
 import { fetchRequestHandler } from '@trpc/server/adapters/fetch';
 import { authRouter } from './router/auth';
 import { entriesRouter } from './router/entries';
+import { MAX_BODY_BYTES } from './router/pushRecords';
 import { linkRouter } from './router/link';
 import { createContext, router } from './trpc';
 import { PRIVACY_HTML } from './privacy';
@@ -75,6 +76,9 @@ async function serveStatic(pathname: string): Promise<Response> {
 
 Bun.serve({
     port,
+    // Hard ceiling on any request. Records are checked one by one, so this is what
+    // stops a huge payload before it is read into memory.
+    maxRequestBodySize: MAX_BODY_BYTES,
     async fetch(req) {
         const url = new URL(req.url);
 

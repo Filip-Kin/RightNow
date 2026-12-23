@@ -614,8 +614,9 @@ interface PushRecord { cellId: string; ciphertext: string; nonce: string; delete
 
 /**
  * Push dirty cells (+ dirty notes + the taxonomy config cell) in <=500-record
- * batches; each batch's dirty flags clear (in memory and on disk) only once the
- * server accepts it, so a failure just leaves the rest to retry. LWW on updatedAt
+ * batches; a record's dirty flag clears (in memory and on disk) only once the
+ * server accepts it, so a failed batch or a refused record stays flagged and goes
+ * again with a later push. LWW on updatedAt
  * server-side. `onProgress(sent,total)` lets a restore show a progress bar. Calls
  * run one after another, so each one covers everything flagged when it was made.
  */
@@ -672,8 +673,15 @@ async function pushDirty(onProgress?: (sent: number, total: number) => void): Pr
             console.error(`[entries] record too large to sync: cell ${record.cellId}, ${record.ciphertext.length} > ${CIPHERTEXT_MAX}`);
             return false;
         });
-        if (slice.length) await trpc.entries.push.mutate({ records: slice.map((x) => x.record) });
-        for (const x of slice) x.clear();
+        const res = slice.length ? await trpc.entries.push.mutate({ records: slice.map((x) => x.record) }) : undefined;
+        // A server from before per-record results sends none: all accepted.
+        const results = res?.results;
+        for (const r of results ?? []) {
+            // eslint-disable-next-line no-console
+            if (!r.accepted) console.error(`[entries] record refused: cell ${r.cellId}, ${r.reason}`);
+        }
+        const accepted = results && new Set(results.filter((r) => r.accepted).map((r) => r.cellId));
+        for (const x of slice) if (!accepted || accepted.has(x.record.cellId)) x.clear();
         await persist();
         onProgress?.(Math.min(i + PUSH_CHUNK, total), total);
         if (i + PUSH_CHUNK < total) await new Promise((resolve) => setTimeout(resolve, 0));

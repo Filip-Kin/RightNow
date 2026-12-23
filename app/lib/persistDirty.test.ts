@@ -47,6 +47,8 @@ mock.module("expo-secure-store", () => ({
 }));
 let pulls = 0;
 let remote: Sent[] = []; // records the next pull returns
+let refuse = new Set<string>(); // cell ids the server refuses, one by one
+let oldServer = false; // answers without per-record results
 let account = { userId: "user-a", wrappedDekRc: "", wrappedDekRcNonce: "" };
 mock.module("./trpc", () => ({
   setAuthToken: () => {},
@@ -60,7 +62,12 @@ mock.module("./trpc", () => ({
           // Like the real input schema, one oversized record refuses the batch.
           if (records.some((r) => r.ciphertext.length > 4096)) throw new Error("ciphertext too long");
           sent.push(...records);
-          for (const r of records) if ((server.get(r.cellId)?.updatedAt ?? -1) < r.updatedAt) server.set(r.cellId, r);
+          for (const r of records) if (!refuse.has(r.cellId) && (server.get(r.cellId)?.updatedAt ?? -1) < r.updatedAt) server.set(r.cellId, r);
+          if (oldServer) return { ok: true, count: records.length };
+          const results = records.map((r) => refuse.has(r.cellId)
+            ? { cellId: r.cellId, accepted: false, reason: "bad_format" }
+            : { cellId: r.cellId, accepted: true });
+          return { ok: true, count: records.length, results };
         },
       },
       pull: { query: async () => { pulls++; return { records: remote.splice(0), total: 0, hasMore: false, cursor: 0, cursorId: "" }; } },
@@ -112,6 +119,8 @@ beforeEach(() => {
   secrets.clear();
   pulls = 0;
   remote = [];
+  refuse = new Set();
+  oldServer = false;
   online = true;
   onSend = null;
 });
@@ -378,4 +387,41 @@ test("a note restored after a pulled deletion reaches the server, and is not exp
   expect(server.get(id)!.deleted).toBe(false);
   expect(openNote(DEK, server.get(id)!).note).toBe("restored note");
   expect(noteFlag(date)).toBe(0);
+});
+
+test("one refused record of three stays flagged; the others clear and the pull runs", async () => {
+  const { entries } = await boot();
+  const [a, b, c] = [3, 4, 5].map((hour) => cellId(DEK, "2026-11-10", hour));
+  for (const hour of [3, 4, 5]) await entries.setEntry("2026-11-10", hour, 3, 2);
+  refuse.add(b);
+  const errors = mock((..._args: unknown[]) => {});
+  const original = console.error;
+  console.error = errors;
+  try {
+    await entries.sync();
+    expect([flag(a), flag(b), flag(c)]).toEqual([0, 1, 0]);
+    expect(pulls).toBe(1);
+    expect(entries.getSyncStatus().status).toBe("ok");
+    expect(errors.mock.calls).toEqual([[`[entries] record refused: cell ${b}, bad_format`]]);
+
+    // No retry loop: once the debounce queued by the writes has fired, nothing goes
+    // out again until something asks for a sync.
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    sent = [];
+    await new Promise((resolve) => setTimeout(resolve, 900));
+    expect(sent).toEqual([]);
+    await entries.sync();
+    expect(sent.map((r) => r.cellId)).toEqual([b]);
+    expect(flag(b)).toBe(1);
+  } finally {
+    console.error = original;
+  }
+});
+
+test("a response without per-record results counts as all accepted", async () => {
+  oldServer = true;
+  const { entries } = await boot();
+  await entries.setEntry("2026-11-10", 3, 3, 2);
+  await entries.push();
+  expect(flag(ID)).toBe(0);
 });

@@ -84,4 +84,4 @@ test("restoring the same backup again writes and pushes nothing", async () => {
   const changed = fixture(5).slice(0, 10);
   await importEntries(changed);
   expect(flushed).toEqual([{ entries: 10 }]);
-});
+}, 30_000); // seals and pushes 35k records; over 5 s on a loaded machine

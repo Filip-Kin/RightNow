@@ -133,8 +133,42 @@ async function main() {
     const cell9b = afterNew.records.find((r) => r.cellId === cellId(k2.cellKey, '2026-05-28', 9))!;
     check('newer write wins', JSON.parse(aeadOpen(k2.dataKey, cell9b.ciphertext, cell9b.nonce).toString()).activity === 7);
 
+    // --- per-record results: one bad record never fails the batch ---
+    console.log('mixed batch');
+    const good = mk('2026-06-01', 9, 1, 1, t0);
+    const oversized = { ...mk('2026-06-01', 10, 1, 1, t0), ciphertext: 'A'.repeat(4097) };
+    const malformed = { ...mk('2026-06-01', 11, 1, 1, t0), updatedAt: 'yesterday' as unknown as number };
+    const nul = { ...mk('2026-06-01', 12, 1, 1, t0), nonce: 'a\0' };
+    const mixed = await client(login.token).entries.push.mutate({
+        records: [good, oversized, malformed, nul, null as unknown as typeof good],
+    });
+    check('one result per record', mixed.results.length === 5);
+    check('results are accepted, too_large, bad_format x3',
+        mixed.results.map((r) => (r.accepted ? 'ok' : r.reason)).join() === 'ok,too_large,bad_format,bad_format,bad_format');
+    check('results name the cell', mixed.results[1].cellId === oversized.cellId);
+    check('response carries no ciphertext', !JSON.stringify(mixed).includes(good.ciphertext) && !JSON.stringify(mixed).includes('AAAA'));
+    const afterMixed = await client(login.token).entries.pull.query({});
+    const stored = (r: { cellId: string }) => afterMixed.records.some((p) => p.cellId === r.cellId);
+    check('only the good record is stored', stored(good) && !stored(oversized) && !stored(malformed) && !stored(nul));
+
+    const allBad = await client(login.token).entries.push.mutate({ records: [oversized] });
+    check('a batch of only refused records succeeds', allBad.ok && !allBad.results[0].accepted);
+    const older = await client(login.token).entries.push.mutate({ records: [{ ...good, updatedAt: t0 - 1 }] });
+    check('a write that loses last-write-wins counts as accepted', older.results[0].accepted);
+    const twice = await client(login.token).entries.push.mutate({
+        records: [mk('2026-06-02', 9, 1, 1, t0), mk('2026-06-02', 9, 2, 2, t0 + 1)],
+    });
+    check('a cell twice in one batch is accepted', twice.results.every((r) => r.accepted));
+
+    console.log('request limits');
+    const rejected = (records: (typeof good)[]) =>
+        client(login.token).entries.push.mutate({ records }).then(() => false).catch(() => true);
+    check('501 records rejected', await rejected(Array.from({ length: 501 }, () => good)));
+    check('request over the body ceiling rejected', await rejected([{ ...good, ciphertext: 'A'.repeat(5 * 1024 * 1024) }]));
+
     // --- incremental pull cursor ---
-    const since = await client(login.token).entries.pull.query({ since: afterNew.cursor });
+    const latest = await client(login.token).entries.pull.query({});
+    const since = await client(login.token).entries.pull.query({ since: latest.cursor, sinceId: latest.cursorId });
     check('pull(since=cursor) returns nothing new', since.records.length === 0);
 
     // --- add the optional email+password backup, then sign in with it on a fresh device ---
