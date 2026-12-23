@@ -58,12 +58,15 @@ export function getDEK(): Uint8Array | null {
 }
 
 async function persistSession(token: string, dekBytes: Uint8Array, email: string, userId: string) {
-    // Start every sign-in (login, register, recovery, QR link) from a clean local
-    // slate, so a previous account's entries/notes/activities can never bleed into
-    // the new one. App restart uses restoreSession() (no clear), so this only fires
-    // on a real sign-in. The account's own data reloads via the next sync().
-    await clearStore();
-    await clearTaxonomy();
+    // A sign-in (login, register, recovery, QR link) to a different account starts
+    // from a clean local slate, so its entries/notes/activities never mix with the
+    // previous one's. The same account signing in again (expired session) keeps
+    // them, including changes not yet on the server. logout() removes the stored
+    // userId and clears, so that path starts clean too.
+    if ((await secureGet(K.userId)) !== userId) {
+        await clearStore();
+        await clearTaxonomy();
+    }
     setAuthToken(token);
     dek = dekBytes;
     await Promise.all([

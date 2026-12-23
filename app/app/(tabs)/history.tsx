@@ -9,6 +9,7 @@ import { useRouter } from "expo-router";
 import { ScreenContainer } from "@/components/ScreenContainer";
 import { Icon } from "@/components/Icon";
 import { setEntry, setNote, sync, useEntries, useNotes, type LocalEntry } from "@/lib/entries";
+import { noteFits } from "@/lib/recordLimit";
 import {
   activityName, feelingColors, feelingIcons, feelings, getActivity, getContrastingTextColor,
   lightenColor, useActivities, type ActivityDef,
@@ -415,7 +416,8 @@ function NoteEditor({ date, initial, onClose }: { date: string; initial: string;
             ref={inputRef}
             style={styles.noteInput}
             value={text}
-            onChangeText={setText}
+            // Capped by sealed size. An over-long imported note can still be shortened.
+            onChangeText={(next) => setText((prev) => (noteFits(date, next) || next.length < prev.length ? next : prev))}
             placeholder="e.g. travel, an event, something memorable…"
             multiline
             autoFocus

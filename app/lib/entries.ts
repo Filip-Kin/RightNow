@@ -21,6 +21,7 @@ import {
 import { dbLoadAll, dbFlush, dbClearAll, type DbEntry, type DbNote } from "./entryDb";
 import { markFilled, markFilledMany, clearFilled, trimFilled } from "./filledHours";
 import { getConfig } from "./config";
+import { CIPHERTEXT_MAX } from "./recordLimit";
 
 export interface LocalEntry {
     date: string; // "YYYY-M-D"
@@ -305,8 +306,8 @@ export function seedFilledFromStore(now: number = Date.now(), windowHours = 25):
  * Auto-fill the given hours with the Sleep activity from a Health read. Only
  * touches hours with no logged data - a manual entry (or any non-health entry)
  * is left alone. Prior health fills are re-labelled if the sleep activity index
- * changed. updatedAt is the slot's real time so a later manual edit always wins
- * LWW (locally and on the server). Returns the number of cells changed.
+ * changed. updatedAt is the slot's real time (or just past the cell it replaces)
+ * so a later manual edit always wins LWW. Returns the number of cells changed.
  */
 export async function fillHealthSleep(
   slots: { date: string; hour: number }[],
@@ -324,7 +325,7 @@ export async function fillHealthSleep(
     if (prev && !prev.deleted && prev.source === "health" && prev.activity === activityIndex) continue;
     store[id] = {
       date, hour, activity: activityIndex, feeling: null,
-      source: "health", updatedAt: slotMs(date, hour), deleted: false,
+      source: "health", updatedAt: stampAfter(slotMs(date, hour), prev), deleted: false,
     };
     dirty.add(id);
     diskEntries.add(id);
@@ -358,7 +359,8 @@ export async function fillTransit(
     const id = cellId(dek, date, hour);
     const prev = store[id];
     if (prev && !prev.deleted && prev.source !== "transit") continue; // never clobber manual/health
-    store[id] = { date, hour, activity, feeling, source: "transit", updatedAt: slotMs(date, hour), deleted: false };
+    if (prev && !prev.deleted && prev.activity === activity && prev.feeling === feeling) continue;
+    store[id] = { date, hour, activity, feeling, source: "transit", updatedAt: stampAfter(slotMs(date, hour), prev), deleted: false };
     dirty.add(id);
     diskEntries.add(id);
     if (activity !== null || feeling !== null) markFilled(date, hour);
@@ -401,6 +403,12 @@ export async function clearTransit(slots: { date: string; hour: number }[]): Pro
 function slotMs(date: string, hour: number): number {
     const [y, mo, d] = date.split("-").map(Number);
     return new Date(y, mo - 1, d, hour, 0, 0, 0).getTime();
+}
+
+/** updatedAt for a backfilled write: the slot's time, but strictly after whatever
+ *  it replaces. The server only accepts a strictly newer record. */
+function stampAfter(slot: number, prev: { updatedAt: number } | undefined): number {
+    return prev ? Math.max(slot, prev.updatedAt + 1) : slot;
 }
 
 /** Local-time epoch ms for a (date "YYYY-M-D", hour) slot start. Exported for the
@@ -475,7 +483,7 @@ export async function importEntries(
         const source = it.source ?? "manual";
         if (activity !== null || feeling !== null) filledSlots.push({ date: it.date, hour: it.hour });
         if (prev && !prev.deleted && prev.activity === activity && prev.feeling === feeling && prev.source === source) continue;
-        const updatedAt = Math.max(slotMs(it.date, it.hour), prev?.updatedAt ?? 0);
+        const updatedAt = stampAfter(slotMs(it.date, it.hour), prev);
         store[id] = { date: it.date, hour: it.hour, activity, feeling, source, updatedAt, deleted: false };
         dirty.add(id);
         diskEntries.add(id);
@@ -498,17 +506,22 @@ export async function importNotes(items: { date: string; note: string }[]): Prom
     if (!dek) throw new Error("Locked: no decryption key");
     await loadStore();
     let n = 0;
+    let changed = 0;
     for (const it of items) {
         if (!it.note) continue;
-        const updatedAt = Math.max(slotMs(it.date, 0), notes[it.date]?.updatedAt ?? 0);
-        notes[it.date] = { text: it.note, updatedAt };
+        n++;
+        const prev = notes[it.date];
+        if (prev && prev.text === it.note) continue;
+        notes[it.date] = { text: it.note, updatedAt: stampAfter(slotMs(it.date, 0), prev) };
         noteDirty.add(it.date);
         diskNotes.add(it.date);
-        n++;
+        changed++;
     }
-    emit();
-    await persist();
-    schedulePush();
+    if (changed) {
+        emit();
+        await persist();
+        schedulePush();
+    }
     return n;
 }
 
@@ -652,11 +665,17 @@ async function pushDirty(onProgress?: (sent: number, total: number) => void): Pr
 
     onProgress?.(0, total);
     for (let i = 0; i < total; i += PUSH_CHUNK) {
-        const slice = sealers.slice(i, i + PUSH_CHUNK).map((seal) => seal());
-        await trpc.entries.push.mutate({ records: slice.map((x) => x.record) });
+        const slice = sealers.slice(i, i + PUSH_CHUNK).map((seal) => seal()).filter(({ record }) => {
+            if (record.ciphertext.length <= CIPHERTEXT_MAX) return true;
+            // The server would refuse the whole batch. It stays flagged.
+            // eslint-disable-next-line no-console
+            console.error(`[entries] record too large to sync: cell ${record.cellId}, ${record.ciphertext.length} > ${CIPHERTEXT_MAX}`);
+            return false;
+        });
+        if (slice.length) await trpc.entries.push.mutate({ records: slice.map((x) => x.record) });
         for (const x of slice) x.clear();
         await persist();
-        onProgress?.(Math.min(i + slice.length, total), total);
+        onProgress?.(Math.min(i + PUSH_CHUNK, total), total);
         if (i + PUSH_CHUNK < total) await new Promise((resolve) => setTimeout(resolve, 0));
     }
 }

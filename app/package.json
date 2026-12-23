@@ -23,6 +23,7 @@
     "@react-native-picker/picker": "2.11.4",
     "@trpc/client": "^11.17.0",
     "expo": "^56",
+    "expo-application": "~56.0.3",
     "expo-background-fetch": "^56.0.16",
     "expo-build-properties": "^56.0.16",
     "expo-camera": "~56.0.7",

@@ -33,21 +33,36 @@ mock.module("@react-native-async-storage/async-storage", () => ({
   },
 }));
 
-interface Sent { cellId: string; updatedAt: number; deleted: boolean }
+interface Sent { cellId: string; ciphertext: string; nonce: string; updatedAt: number; deleted: boolean }
 let sent: Sent[] = [];
+// Stands in for the server's table: a record replaces one only when strictly newer.
+const server = new Map<string, Sent>();
 let online = true;
 let onSend: (() => Promise<void>) | null = null;
+const secrets = new Map<string, string>();
+mock.module("expo-secure-store", () => ({
+  getItemAsync: async (k: string) => secrets.get(k) ?? null,
+  setItemAsync: async (k: string, v: string) => { secrets.set(k, v); },
+  deleteItemAsync: async (k: string) => { secrets.delete(k); },
+}));
+let pulls = 0;
+let account = { userId: "user-a", wrappedDekRc: "", wrappedDekRcNonce: "" };
 mock.module("./trpc", () => ({
+  setAuthToken: () => {},
   trpc: {
+    auth: { signInWithCode: { mutate: async () => ({ token: "t", ...account }) } },
     entries: {
       push: {
         mutate: async ({ records }: { records: Sent[] }) => {
           if (!online) throw new Error("network request failed");
           await onSend?.();
+          // Like the real input schema, one oversized record refuses the batch.
+          if (records.some((r) => r.ciphertext.length > 4096)) throw new Error("ciphertext too long");
           sent.push(...records);
+          for (const r of records) if ((server.get(r.cellId)?.updatedAt ?? -1) < r.updatedAt) server.set(r.cellId, r);
         },
       },
-      pull: { query: async () => ({ records: [], total: 0, hasMore: false, cursor: 0, cursorId: "" }) },
+      pull: { query: async () => { pulls++; return { records: [], total: 0, hasMore: false, cursor: 0, cursorId: "" }; } },
     },
   },
 }));
@@ -68,7 +83,8 @@ mock.module("./time", () => ({ useDate: () => new Date() }));
 mock.module("./config", () => ({ getConfig: () => undefined }));
 mock.module("@/components/Icon", () => ({ Icon: () => null, VerySadIcon: () => null }));
 
-const { cellId, configCellId } = await import("./crypto");
+const { cellId, configCellId, deriveFromRecoveryCode, noteCellId, normalizeRecoveryCode, openEntry, sealNote, wrapDEK } = await import("./crypto");
+const { CIPHERTEXT_MAX, noteFits } = await import("./recordLimit");
 
 let run = 0;
 /** A new process: fresh module state over whatever is on disk. */
@@ -90,6 +106,9 @@ beforeEach(() => {
   sqlite = new Database(":memory:");
   kv.clear();
   sent = [];
+  server.clear();
+  secrets.clear();
+  pulls = 0;
   online = true;
   onSend = null;
 });
@@ -223,4 +242,105 @@ test("a background run that cannot reach the server keeps the flag and logs", as
   expect(sent).toEqual([]);
   expect(flag(ID)).toBe(1);
   expect(errors.mock.calls.map((c) => c[0])).toContain("[entries] push failed:");
+});
+
+const onServer = (id: string) => openEntry(DEK, server.get(id)!);
+
+test("a quick-log answer over a cell logged in the app at T is accepted by the server", async () => {
+  const { entries } = await boot();
+  await entries.setEntry("2026-11-10", 3, 3, 2);
+  await entries.push();
+  const T = server.get(ID)!.updatedAt;
+  await entries.importEntries([{ date: "2026-11-10", hour: 3, activity: 8, feeling: 4 }]);
+  await entries.push();
+  expect(server.get(ID)!.updatedAt).toBeGreaterThan(T);
+  expect(onServer(ID).activity).toBe(8);
+  expect(flag(ID)).toBe(0);
+});
+
+test("transit, health and note backfills over newer records are accepted", async () => {
+  const { entries } = await boot();
+  const later = Date.now() + 10 * 365 * 24 * 3600_000; // newer than any slot time
+  const stamp = () => sqlite.query("UPDATE entries SET updated_at = ?").run(later);
+  await entries.setTransitEntry("2026-11-10", 3, 3, 2);
+  await entries.setEntry("2026-11-10", 4, null, null, "health");
+  await entries.setNote("2026-11-10", "old");
+  await entries.push();
+  stamp();
+  sqlite.query("UPDATE notes SET updated_at = ?").run(later);
+
+  const next = await boot();
+  server.clear();
+  await next.entries.fillTransit([{ date: "2026-11-10", hour: 3, activity: 8, feeling: 4 }]);
+  await next.entries.fillHealthSleep([{ date: "2026-11-10", hour: 4 }], 0);
+  await next.entries.importNotes([{ date: "2026-11-10", note: "new" }]);
+  await next.entries.push();
+  expect([...server.values()].map((r) => r.updatedAt)).toEqual([later + 1, later + 1, later + 1]);
+});
+
+test("a backfill that changes nothing writes and sends nothing", async () => {
+  const { entries } = await boot();
+  await entries.importEntries([{ date: "2026-11-10", hour: 3, activity: 3 }]);
+  await entries.fillTransit([{ date: "2026-11-10", hour: 4, activity: 3, feeling: 2 }]);
+  await entries.importNotes([{ date: "2026-11-10", note: "note" }]);
+  await entries.push();
+  const before = [...server.values()].map((r) => r.updatedAt);
+  sent = [];
+  await entries.importEntries([{ date: "2026-11-10", hour: 3, activity: 3 }]);
+  await entries.fillTransit([{ date: "2026-11-10", hour: 4, activity: 3, feeling: 2 }]);
+  expect(await entries.importNotes([{ date: "2026-11-10", note: "note" }])).toBe(1);
+  await entries.push();
+  expect(sent).toEqual([]);
+  expect([...server.values()].map((r) => r.updatedAt)).toEqual(before);
+});
+
+test("an oversized note stays flagged while the rest is sent and sync still pulls", async () => {
+  const { entries } = await boot();
+  await entries.setNote("2026-11-10", "x".repeat(3000));
+  await entries.setEntry("2026-11-10", 3, 3, 2);
+  const errors = mock((..._args: unknown[]) => {});
+  const original = console.error;
+  console.error = errors;
+  try { await entries.sync(); } finally { console.error = original; }
+  expect(sent.map((r) => r.cellId)).toEqual([ID]);
+  expect(flag(ID)).toBe(0);
+  expect(noteFlag("2026-11-10")).toBe(1);
+  expect(pulls).toBe(1);
+  expect(entries.getSyncStatus().status).toBe("ok");
+  expect(String(errors.mock.calls[0][0])).toContain(`[entries] record too large to sync: cell ${noteCellId(DEK, "2026-11-10")}`);
+});
+
+test("the note limit is the largest size that seals under the server cap", () => {
+  const date = "2026-12-31";
+  for (const ch of ["a", "é", "漢", "😀", "\n", '"']) {
+    let note = "";
+    while (noteFits(date, note + ch)) note += ch;
+    expect(sealNote(DEK, { date, note }).ciphertext.length).toBeLessThanOrEqual(CIPHERTEXT_MAX);
+  }
+  // 1888 bytes of text is the last size that fits; one more byte needs another block.
+  const limit = "漢".repeat(629) + "a";
+  expect(noteFits(date, limit)).toBe(true);
+  expect(noteFits(date, limit + "a")).toBe(false);
+  expect(sealNote(DEK, { date, note: limit + "a" }).ciphertext.length).toBeGreaterThan(CIPHERTEXT_MAX);
+});
+
+test("signing in again keeps unsent rows for the same account and clears them for another", async () => {
+  const code = "ABCDE-FGHJK-MNPQR-STVWX-YZ234";
+  const wrapped = wrapDEK(deriveFromRecoveryCode(normalizeRecoveryCode(code)).kek, DEK);
+  account = { userId: "user-a", wrappedDekRc: wrapped.ciphertext, wrappedDekRcNonce: wrapped.nonce };
+  await boot();
+  const auth: typeof import("./auth") = await import("./auth.ts?real");
+  const entries = await import("./entries"); // the instance auth clears
+  await entries.clearStore();
+  await auth.signInWithCode(code);
+  online = false;
+  await entries.setEntry("2026-11-10", 3, 3, 2);
+
+  await auth.signInWithCode(code); // expired session, same account
+  expect(flag(ID)).toBe(1);
+
+  account = { ...account, userId: "user-b" };
+  await auth.signInWithCode(code);
+  expect(flag(ID)).toBeUndefined();
+  expect(entries.getAllEntries()).toEqual([]);
 });
