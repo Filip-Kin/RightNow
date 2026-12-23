@@ -818,8 +818,11 @@ async function runSync(onProgress?: (done: number, total: number, phase?: "push"
             } else {
                 const existing = notes[p.date];
                 if (existing && existing.updatedAt >= r.updatedAt) continue;
-                if (r.deleted || !p.note) { delete notes[p.date]; noteDirty.delete(p.date); }
-                else notes[p.date] = { text: p.note, updatedAt: r.updatedAt };
+                // A deleted note stays as empty text with the deletion's time (like an
+                // entry tombstone), so a later restore can be stamped after it.
+                const text = r.deleted ? "" : p.note;
+                notes[p.date] = { text, updatedAt: r.updatedAt };
+                if (!text) noteDirty.delete(p.date);
                 diskNotes.add(p.date);
                 changed = true;
             }

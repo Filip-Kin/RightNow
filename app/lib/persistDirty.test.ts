@@ -3,7 +3,7 @@
 // entryDb.ts and activities.tsx over bun:sqlite and an in-memory AsyncStorage; a
 // "restart" is a fresh import of the modules over the same storage.
 import { Database, type SQLQueryBindings } from "bun:sqlite";
-import { afterAll, beforeEach, expect, mock, test } from "bun:test";
+import { afterEach, beforeEach, expect, mock, test } from "bun:test";
 
 let sqlite = new Database(":memory:");
 const kv = new Map<string, string>();
@@ -46,6 +46,7 @@ mock.module("expo-secure-store", () => ({
   deleteItemAsync: async (k: string) => { secrets.delete(k); },
 }));
 let pulls = 0;
+let remote: Sent[] = []; // records the next pull returns
 let account = { userId: "user-a", wrappedDekRc: "", wrappedDekRcNonce: "" };
 mock.module("./trpc", () => ({
   setAuthToken: () => {},
@@ -62,7 +63,7 @@ mock.module("./trpc", () => ({
           for (const r of records) if ((server.get(r.cellId)?.updatedAt ?? -1) < r.updatedAt) server.set(r.cellId, r);
         },
       },
-      pull: { query: async () => { pulls++; return { records: [], total: 0, hasMore: false, cursor: 0, cursorId: "" }; } },
+      pull: { query: async () => { pulls++; return { records: remote.splice(0), total: 0, hasMore: false, cursor: 0, cursorId: "" }; } },
     },
   },
 }));
@@ -83,8 +84,9 @@ mock.module("./time", () => ({ useDate: () => new Date() }));
 mock.module("./config", () => ({ getConfig: () => undefined }));
 mock.module("@/components/Icon", () => ({ Icon: () => null, VerySadIcon: () => null }));
 
-const { cellId, configCellId, deriveFromRecoveryCode, noteCellId, normalizeRecoveryCode, openEntry, sealNote, wrapDEK } = await import("./crypto");
+const { cellId, configCellId, deriveFromRecoveryCode, noteCellId, normalizeRecoveryCode, openEntry, openNote, sealNote, wrapDEK } = await import("./crypto");
 const { CIPHERTEXT_MAX, noteFits } = await import("./recordLimit");
+const { serializeBackup } = await import("./backup");
 
 let run = 0;
 /** A new process: fresh module state over whatever is on disk. */
@@ -109,6 +111,7 @@ beforeEach(() => {
   server.clear();
   secrets.clear();
   pulls = 0;
+  remote = [];
   online = true;
   onSend = null;
 });
@@ -212,9 +215,9 @@ test("an unpushed activity edit survives a restart", async () => {
   expect(sent).toEqual([]);
 });
 
-// Let the debounce timers of the earlier "processes" fire before the next test file
-// swaps the mocked modules under them.
-afterAll(() => new Promise<void>((resolve) => setTimeout(resolve, 500)));
+// Let a test's 400 ms debounce timers fire against its own database, before the next
+// test (or test file) swaps what is underneath them.
+afterEach(() => new Promise<void>((resolve) => setTimeout(resolve, 450)));
 
 /** A flagged row left on disk by an earlier run, then the real background task. */
 async function backgroundRun() {
@@ -343,4 +346,36 @@ test("signing in again keeps unsent rows for the same account and clears them fo
   await auth.signInWithCode(code);
   expect(flag(ID)).toBeUndefined();
   expect(entries.getAllEntries()).toEqual([]);
+});
+
+test("a note restored after a pulled deletion reaches the server, and is not exported while deleted", async () => {
+  const date = "2026-11-10";
+  const id = noteCellId(DEK, date);
+  const first = await boot();
+  await first.entries.setNote(date, "restored note");
+  await first.entries.push();
+
+  // Another device deletes the note at D.
+  const D = server.get(id)!.updatedAt + 1000;
+  const deletion = { cellId: id, ...sealNote(DEK, { date, note: "" }), deleted: true, updatedAt: D };
+  server.set(id, deletion);
+  remote = [deletion];
+  await first.entries.sync();
+  expect(first.entries.getNote(date)).toBeUndefined();
+  expect(first.entries.getNotes()).toEqual({});
+  expect(first.entries.countInRange(date, date)).toBe(0);
+  const backup = serializeBackup(first.activities.getActivities(), first.entries.getAllEntries(), first.entries.getNotes(), "2026-12-23T00:00:00Z");
+  expect(JSON.parse(backup).notes).toEqual([]);
+  expect(backup).not.toContain("restored note");
+
+  // Restore in a later process: the deletion's time must have been kept on disk.
+  const second = await boot();
+  sent = [];
+  await second.entries.importNotes([{ date, note: "restored note" }]);
+  await second.entries.push();
+  expect(sent).toHaveLength(1);
+  expect(server.get(id)!.updatedAt).toBeGreaterThan(D);
+  expect(server.get(id)!.deleted).toBe(false);
+  expect(openNote(DEK, server.get(id)!).note).toBe("restored note");
+  expect(noteFlag(date)).toBe(0);
 });
