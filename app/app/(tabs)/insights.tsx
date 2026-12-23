@@ -150,7 +150,7 @@ export default function InsightsScreen() {
                   <View style={styles.donutRow}>
                     <DonutChart slices={stats.dist.map((s) => ({ value: s.hours, color: activityColor(s.activity) }))} track={c.track} />
                     <View style={styles.donutLegend}>
-                      {stats.dist.slice(0, 8).map((s) => (
+                      {stats.dist.map((s) => (
                         <View key={s.activity} style={styles.legendItem}>
                           <View style={[styles.swatch, { backgroundColor: activityColor(s.activity) }]} />
                           <Text style={styles.legendText} numberOfLines={1}>{activityName(s.activity)}</Text>
