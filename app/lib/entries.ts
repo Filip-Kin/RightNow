@@ -458,10 +458,15 @@ const IMPORT_YIELD = 500;
  * restoring a backup over the same data uploads nothing. `source` defaults to
  * "manual" (CSV import); a backup restore passes each entry's own source.
  * `onProgress(done,total)` reports the loop for a progress bar. Returns items seen.
+ *
+ * `fillMissing` (backup restore) never replaces a value the cell already has:
+ * activity and feeling are each filled only when empty, whatever the timestamps
+ * say. No feeling is added to an activity in `skipFeeling`. Returns cells changed.
  */
 export async function importEntries(
     items: { date: string; hour: number; activity?: number | null; feeling?: number | null; source?: LocalEntry["source"] }[],
     onProgress?: (done: number, total: number) => void,
+    fillMissing?: { skipFeeling: ReadonlySet<number> },
 ): Promise<number> {
     const dek = getDEK();
     if (!dek) throw new Error("Locked: no decryption key");
@@ -478,9 +483,16 @@ export async function importEntries(
         const it = items[i];
         const id = cellId(dek, it.date, it.hour);
         const prev = store[id];
-        const activity = it.activity !== undefined ? it.activity : (prev?.activity ?? null);
-        const feeling = it.feeling !== undefined ? it.feeling : (prev?.feeling ?? null);
-        const source = it.source ?? "manual";
+        let activity = it.activity !== undefined ? it.activity : (prev?.activity ?? null);
+        let feeling = it.feeling !== undefined ? it.feeling : (prev?.feeling ?? null);
+        let source = it.source ?? "manual";
+        if (fillMissing && prev && !prev.deleted) {
+            activity = prev.activity ?? it.activity ?? null;
+            const skips = activity !== null && fillMissing.skipFeeling.has(activity);
+            feeling = prev.feeling ?? (skips ? null : it.feeling ?? null);
+            if (activity === prev.activity && feeling === prev.feeling) continue;
+            if (prev.activity !== null || prev.feeling !== null) source = prev.source;
+        }
         if (activity !== null || feeling !== null) filledSlots.push({ date: it.date, hour: it.hour });
         if (prev && !prev.deleted && prev.activity === activity && prev.feeling === feeling && prev.source === source) continue;
         const updatedAt = stampAfter(slotMs(it.date, it.hour), prev);
@@ -497,11 +509,13 @@ export async function importEntries(
         await persist();
         schedulePush();
     }
-    return total;
+    return fillMissing ? changed : total;
 }
 
-/** Bulk import day notes (used by CSV import). Day-real-time updatedAt so manual edits win. */
-export async function importNotes(items: { date: string; note: string }[]): Promise<number> {
+/** Bulk import day notes (CSV import, backup restore). Day-real-time updatedAt so
+ *  manual edits win. `fillMissing` keeps every existing note and returns the
+ *  number added. */
+export async function importNotes(items: { date: string; note: string }[], fillMissing = false): Promise<number> {
     const dek = getDEK();
     if (!dek) throw new Error("Locked: no decryption key");
     await loadStore();
@@ -511,7 +525,7 @@ export async function importNotes(items: { date: string; note: string }[]): Prom
         if (!it.note) continue;
         n++;
         const prev = notes[it.date];
-        if (prev && prev.text === it.note) continue;
+        if (prev && (prev.text === it.note || (fillMissing && prev.text))) continue;
         notes[it.date] = { text: it.note, updatedAt: stampAfter(slotMs(it.date, 0), prev) };
         noteDirty.add(it.date);
         diskNotes.add(it.date);
@@ -522,7 +536,7 @@ export async function importNotes(items: { date: string; note: string }[]): Prom
         await persist();
         schedulePush();
     }
-    return n;
+    return fillMissing ? changed : n;
 }
 
 /** Chronological compare of two "YYYY-M-D" date strings (numeric per field). */

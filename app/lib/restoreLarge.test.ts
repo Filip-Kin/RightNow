@@ -24,7 +24,7 @@ mock.module("./activities", () => ({
   subscribeTaxonomy: () => () => {}, taxonomyDirty: () => false, taxonomySealedRecord: () => ({}),
 }));
 
-const { importEntries, clearStore, getAllEntries, push } = await import("./entries");
+const { importEntries, importNotes, setEntry, setNote, getEntry, getNote, loadStore, clearStore, getAllEntries, push } = await import("./entries");
 const filledMod = await import("./filledHours");
 
 const N = 35_000;
@@ -85,3 +85,40 @@ test("restoring the same backup again writes and pushes nothing", async () => {
   await importEntries(changed);
   expect(flushed).toEqual([{ entries: 10 }]);
 }, 30_000); // seals and pushes 35k records; over 5 s on a loaded machine
+
+// #region restore fills only what is missing, judged by data and not timestamps
+const skip = { skipFeeling: new Set([0]) };
+const D = "2026-11-12";
+const at = (hour: number) => { const e = getEntry(D, hour)!; return [e.activity, e.feeling]; };
+
+beforeEach(async () => { await loadStore(); });
+
+test("keeps existing values and fills each empty field", async () => {
+  await setEntry(D, 1, 5, 4);
+  await setEntry(D, 2, 5, null);
+  await setEntry(D, 3, null, 1);
+  await setEntry(D, 4, 0, null);
+  const n = await importEntries([1, 2, 3, 4, 5].map((hour) => ({ date: D, hour, activity: 8, feeling: 2 })), undefined, skip);
+  expect([1, 2, 3, 4, 5].map(at)).toEqual([[5, 4], [5, 2], [8, 1], [0, null], [8, 2]]);
+  expect(n).toBe(3);
+});
+
+test("a filled field is stamped after the record it replaces", async () => {
+  await setEntry(D, 2, 5, null);
+  const before = getEntry(D, 2)!.updatedAt;
+  await importEntries([{ date: D, hour: 2, activity: 5, feeling: 3 }], undefined, skip);
+  expect(getEntry(D, 2)!.updatedAt).toBeGreaterThan(before);
+});
+
+test("an empty value in the file does not clear one", async () => {
+  await setEntry(D, 1, 5, 4);
+  expect(await importEntries([{ date: D, hour: 1, activity: null, feeling: null }], undefined, skip)).toBe(0);
+  expect(at(1)).toEqual([5, 4]);
+});
+
+test("keeps an existing note and adds a missing one", async () => {
+  await setNote(D, "mine");
+  const n = await importNotes([{ date: D, note: "file" }, { date: "2026-11-13", note: "new" }], true);
+  expect([getNote(D), getNote("2026-11-13"), n]).toEqual(["mine", "new", 1]);
+});
+// #endregion

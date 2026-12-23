@@ -7,7 +7,7 @@ import { SafeAreaView } from "react-native-safe-area-context";
 import * as DocumentPicker from "expo-document-picker";
 import { File as FsFile } from "expo-file-system";
 import { ScreenContainer } from "@/components/ScreenContainer";
-import { getAllEntries, getNotes, importEntries, importNotes, loadStore, push, useEntries, useNotes } from "@/lib/entries";
+import { getAllEntries, getNotes, importEntries, importNotes, loadStore, push, sync, useEntries, useNotes } from "@/lib/entries";
 import { getActivities, setActivities, useActivities } from "@/lib/activities";
 import { serializeBackup, parseBackup, backupFilename } from "@/lib/backup";
 import { saveExport } from "@/lib/share";
@@ -71,24 +71,34 @@ export default function BackupScreen() {
       if (res.canceled) return;
       const text = await readPickedFile(res.assets[0]);
       const parsed = parseBackup(text);
-      if (entries.length > 0) {
+      const hasData = entries.length > 0;
+      if (hasData) {
         const ok = await confirmAsync(
           "Restore over existing data?",
-          `This account already has ${entries.length} logged hour${entries.length === 1 ? "" : "s"}. Restoring replaces your activities with the backup's and merges its ${parsed.entries.length} entries in (newest wins). This can't be undone.`,
+          `Account: ${entries.length} hours. Backup: ${parsed.entries.length} hours. Missing values only.`,
         );
         if (!ok) return;
       }
       setBusy(true);
-      if (parsed.activities.length) setActivities(parsed.activities);
+      // Pull first, so "missing" is judged against the server's data too.
+      await sync();
+      // An empty account takes the backup's activities; otherwise only new ones are added.
+      if (parsed.activities.length) {
+        const current = getActivities();
+        const added = parsed.activities.filter((a) => !current.some((b) => b.index === a.index));
+        if (!hasData) setActivities(parsed.activities);
+        else if (added.length) setActivities([...current, ...added]);
+      }
+      const skipFeeling = new Set(getActivities().filter((a) => a.skipFeeling).map((a) => a.index));
       // Import in yielding batches (a 30k-entry backup used to freeze and then crash
       // the app), keeping each entry's source, with one bar across both phases.
-      const n = await importEntries(parsed.entries, (done, total) => setProgress({ phase: "import", done, total }));
-      const m = await importNotes(parsed.notes);
+      const n = await importEntries(parsed.entries, (done, total) => setProgress({ phase: "import", done, total }), { skipFeeling });
+      const m = await importNotes(parsed.notes, true);
       // Push to the server now (in <=500 batches) with a progress bar, instead of
       // leaving it to the silent background push. Unchanged cells were skipped above.
       await push((done, total) => setProgress({ phase: "sync", done, total }));
       setProgress(null);
-      setMsg(`Restored and synced ${n} entr${n === 1 ? "y" : "ies"}, ${parsed.activities.length} activities${m ? `, ${m} note${m === 1 ? "" : "s"}` : ""}.`);
+      setMsg(`Restored: ${n} hour${n === 1 ? "" : "s"}, ${m} note${m === 1 ? "" : "s"}`);
     } catch (e) {
       setProgress(null);
       setError(e instanceof Error ? e.message : "Restore failed.");
@@ -124,10 +134,7 @@ export default function BackupScreen() {
           </TouchableOpacity>
 
           <Text style={styles.label}>Restore</Text>
-          <Text style={styles.hint}>
-            Imports a backup file into the account you're signed in to now, merging with anything already
-            here (newest wins). Your activities are replaced with the backup's.
-          </Text>
+          <Text style={styles.hint}>Missing activities, feelings and notes only</Text>
           <TouchableOpacity style={[styles.outlineBtn, busy && styles.disabled]} onPress={restoreBackup} disabled={busy}>
             {busy ? <ActivityIndicator color={c.primary} /> : <Text style={styles.outlineText}>Restore from backup</Text>}
           </TouchableOpacity>
