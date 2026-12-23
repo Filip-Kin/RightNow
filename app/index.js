@@ -2,7 +2,13 @@
 // loads, so the native HeadlessJsTaskService (started by the quick-log overlay or
 // the Wear OS listener) can invoke it to drain the plaintext answer queue into the
 // encrypted store even when the app UI is killed.
+//
+// A background launch never renders the app, so anything it needs is imported here:
+// the random-values polyfill (sealing a record needs it) and the module that
+// defines the background-fetch task.
+import "react-native-get-random-values";
 import { AppRegistry, NativeModules, Platform } from "react-native";
+import "./lib/hourlyReminder";
 
 // Global JS error handler: log any uncaught JS error so it's diagnosable instead of
 // vanishing, then delegate to the previous handler so we don't change fatal behavior.
@@ -27,8 +33,9 @@ if (Platform.OS === "android") {
       const { drainQuickLogQueue } = await import("./lib/quickLog");
       await restoreSession(); // load the cached DEK into memory for this JS context
       await drainQuickLogQueue();
-    } catch {
-      /* leave the queue for the next wake / background-fetch */
+    } catch (e) {
+      // Leave the queue for the next wake / background-fetch.
+      console.error("[headless] drain failed:", e);
     }
     // Fill sleep from Health Connect in the background, so the hourly nudge (which
     // the alarm kicks this task from) stops nagging for hours you were asleep - and
@@ -47,8 +54,16 @@ if (Platform.OS === "android") {
       }
       // Recompute/cancel the posted notification against the (now sleep-filled) ledger.
       try { await NativeModules.QuickLog?.refreshNotification?.(); } catch { /* older native */ }
-    } catch {
-      /* health unavailable / locked: the notification just isn't refreshed this tick */
+    } catch (e) {
+      // Health unavailable / locked: the notification isn't refreshed this tick.
+      console.error("[headless] sleep fill failed:", e);
+    }
+    // Send what the sleep fill wrote (and anything older) before the task ends.
+    try {
+      const { flushPending } = await import("./lib/entries");
+      await flushPending();
+    } catch (e) {
+      console.error("[headless] push failed:", e);
     }
   });
 }

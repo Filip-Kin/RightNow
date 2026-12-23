@@ -18,7 +18,7 @@ import {
     applyPulledConfig, loadTaxonomy, markTaxonomyClean,
     subscribeTaxonomy, taxonomyDirty, taxonomySealedRecord,
 } from "./activities";
-import { dbLoadAll, dbFlush, dbClearAll, type DbEntry } from "./entryDb";
+import { dbLoadAll, dbFlush, dbClearAll, type DbEntry, type DbNote } from "./entryDb";
 import { markFilled, markFilledMany, clearFilled, trimFilled } from "./filledHours";
 import { getConfig } from "./config";
 
@@ -46,11 +46,14 @@ let store: Record<string, LocalEntry> = {}; // cellId -> entry
 let notes: Record<string, LocalNote> = {}; // date "YYYY-M-D" -> note
 let cursor = 0; // server receivedAt cursor (ms) for incremental pull
 let cursorId = ""; // tie-breaker id for the keyset cursor (rows can share a received_at)
+// Un-pushed local changes. Stored as the `dirty` column of each row, written by the
+// same persist() as the row itself and rebuilt by loadStore(), so they survive the
+// process ending before a push succeeds.
 const dirty = new Set<string>(); // entry cellIds with un-pushed local changes
 const noteDirty = new Set<string>(); // dates with un-pushed note changes
-// Disk-write queues, drained by persist(). Separate from `dirty`/`noteDirty`
-// (which track server pushes and clear independently): a pulled server change
-// must be written to disk even though it isn't "dirty" to push back.
+// Disk-write queues, drained by persist(). Separate from `dirty`/`noteDirty`: a
+// pulled server change must be written to disk even though it isn't "dirty" to
+// push back.
 const diskEntries = new Set<string>(); // cellIds whose row needs (re)writing
 const diskNotes = new Set<string>(); // dates whose note row needs writing/deleting
 let diskCursor = false; // cursor changed and needs writing
@@ -66,9 +69,18 @@ export function subscribeEntries(fn: () => void): () => void {
     return () => void listeners.delete(fn);
 }
 
-/** Flush queued row changes to SQLite. Drains the disk queues; reads each row's
- *  current state from the in-memory store so we always write the latest value. */
-async function persist() {
+/** Flush queued row changes to SQLite. Flushes run one at a time: they share one
+ *  connection, and overlapping transactions would roll each other back. */
+let persistChain: Promise<void> = Promise.resolve();
+function persist(): Promise<void> {
+    const run = persistChain.then(flushDisk);
+    persistChain = run.catch(() => {/* the caller gets the error */});
+    return run;
+}
+
+/** Drains the disk queues; reads each row's current state from the in-memory store
+ *  so we always write the latest value. A failed write goes back on the queue. */
+async function flushDisk() {
     if (!diskEntries.size && !diskNotes.size && !diskCursor) return;
     const eids = [...diskEntries]; diskEntries.clear();
     const ndates = [...diskNotes]; diskNotes.clear();
@@ -77,20 +89,35 @@ async function persist() {
     const entries: DbEntry[] = [];
     for (const id of eids) {
         const e = store[id];
-        if (e) entries.push({ cellId: id, date: e.date, hour: e.hour, activity: e.activity, feeling: e.feeling, source: e.source, updatedAt: e.updatedAt, deleted: e.deleted });
+        if (e) entries.push({ cellId: id, date: e.date, hour: e.hour, activity: e.activity, feeling: e.feeling, source: e.source, updatedAt: e.updatedAt, deleted: e.deleted, dirty: dirty.has(id) });
     }
-    const noteUpserts: { date: string; text: string; updatedAt: number }[] = [];
+    const noteUpserts: DbNote[] = [];
     const noteDeletes: string[] = [];
     for (const d of ndates) {
         const n = notes[d];
-        if (n) noteUpserts.push({ date: d, text: n.text, updatedAt: n.updatedAt });
+        if (n) noteUpserts.push({ date: d, text: n.text, updatedAt: n.updatedAt, dirty: noteDirty.has(d) });
         else noteDeletes.push(d);
     }
-    await dbFlush({ entries, notes: noteUpserts, deleteNotes: noteDeletes, cursor: cflag ? cursor : null, cursorId: cflag ? cursorId : null });
+    try {
+        await dbFlush({ entries, notes: noteUpserts, deleteNotes: noteDeletes, cursor: cflag ? cursor : null, cursorId: cflag ? cursorId : null });
+    } catch (e) {
+        for (const id of eids) diskEntries.add(id);
+        for (const d of ndates) diskNotes.add(d);
+        if (cflag) diskCursor = true;
+        throw e;
+    }
 }
 
-export async function loadStore(): Promise<void> {
-    if (loaded) return;
+// Concurrent callers share one load, so a second load can't replace the store
+// under a caller that has already written to it.
+let loading: Promise<void> | null = null;
+export function loadStore(): Promise<void> {
+    if (loaded) return Promise.resolve();
+    loading ??= readStore().finally(() => { loading = null; });
+    return loading;
+}
+
+async function readStore(): Promise<void> {
     // Drop the old oversized AsyncStorage blobs (safe even when unreadable -
     // removeItem deletes by key without reading the value).
     AsyncStorage.multiRemove(LEGACY_KEYS).catch(() => {});
@@ -99,9 +126,13 @@ export async function loadStore(): Promise<void> {
         store = {};
         for (const e of all.entries) {
             store[e.cellId] = { date: e.date, hour: e.hour, activity: e.activity, feeling: e.feeling, source: e.source as LocalEntry["source"], updatedAt: e.updatedAt, deleted: e.deleted };
+            if (e.dirty) dirty.add(e.cellId);
         }
         notes = {};
-        for (const n of all.notes) notes[n.date] = { text: n.text, updatedAt: n.updatedAt };
+        for (const n of all.notes) {
+            notes[n.date] = { text: n.text, updatedAt: n.updatedAt };
+            if (n.dirty) noteDirty.add(n.date);
+        }
         cursor = all.cursor;
         cursorId = all.cursorId;
     } catch (e) {
@@ -131,6 +162,7 @@ export async function clearStore(): Promise<void> {
     diskNotes.clear();
     diskCursor = false;
     loaded = false;
+    await persistChain; // an in-flight flush must not land after the wipe
     await dbClearAll();
     emit();
 }
@@ -539,8 +571,20 @@ function schedulePush() {
     if (pushTimer) return;
     pushTimer = setTimeout(() => {
         pushTimer = null;
-        push().catch(() => {/* stays dirty; retried on next sync */});
+        void flushPending();
     }, 400);
+}
+
+/** Push everything flagged now. Background callers await this, because the process
+ *  can end before the debounce fires. Never throws: a failed record stays flagged
+ *  and goes with the next sync, app start or background run. */
+export async function flushPending(): Promise<void> {
+    try {
+        await push();
+    } catch (e) {
+        // eslint-disable-next-line no-console
+        console.error("[entries] push failed:", e);
+    }
 }
 
 // Editing custom activities marks the taxonomy dirty; push it on the same debounce.
@@ -551,56 +595,69 @@ subscribeTaxonomy(() => {
 // The server caps each push at 500 records, so a large import (years of hourly
 // cells) must go up in batches - sending them all at once was silently rejected.
 const PUSH_CHUNK = 500;
-let pushing = false;
+let pushChain: Promise<void> = Promise.resolve();
 
 interface PushRecord { cellId: string; ciphertext: string; nonce: string; deleted: boolean; updatedAt: number }
 
 /**
  * Push dirty cells (+ dirty notes + the taxonomy config cell) in <=500-record
- * batches; each batch's dirty flags clear only on its success, so a failure just
- * leaves the rest to retry. LWW on updatedAt server-side. `onProgress(sent,total)`
- * lets a restore show a progress bar. Re-entrancy-guarded.
+ * batches; each batch's dirty flags clear (in memory and on disk) only once the
+ * server accepts it, so a failure just leaves the rest to retry. LWW on updatedAt
+ * server-side. `onProgress(sent,total)` lets a restore show a progress bar. Calls
+ * run one after another, so each one covers everything flagged when it was made.
  */
-export async function push(onProgress?: (sent: number, total: number) => void): Promise<void> {
-    const dek = getDEK();
-    if (!dek || pushing) return;
-    pushing = true;
-    try {
-        // Defer the (CPU-heavy) sealing to the chunk loop so a big push doesn't freeze
-        // the JS thread up front: each chunk is sealed right before it's uploaded, and
-        // we yield between chunks so the progress bar repaints.
-        type Sealer = () => { record: PushRecord; clear: () => void };
-        const sealers: Sealer[] = [];
-        for (const id of [...dirty]) {
-            sealers.push(() => {
-                const e = store[id];
-                const sealed = sealEntry(dek, { date: e.date, hour: e.hour, activity: e.activity, feeling: e.feeling, source: e.source });
-                return { record: { cellId: id, ciphertext: sealed.ciphertext, nonce: sealed.nonce, deleted: e.deleted, updatedAt: e.updatedAt }, clear: () => dirty.delete(id) };
-            });
-        }
-        for (const d of [...noteDirty]) {
-            sealers.push(() => {
-                const n = notes[d];
-                const sealed = sealNote(dek, { date: d, note: n.text });
-                return { record: { cellId: noteCellId(dek, d), ciphertext: sealed.ciphertext, nonce: sealed.nonce, deleted: !n.text, updatedAt: n.updatedAt }, clear: () => noteDirty.delete(d) };
-            });
-        }
-        if (taxonomyDirty()) {
-            sealers.push(() => ({ record: taxonomySealedRecord(dek), clear: () => markTaxonomyClean() }));
-        }
-        const total = sealers.length;
-        if (total === 0) return;
+export function push(onProgress?: (sent: number, total: number) => void): Promise<void> {
+    const run = pushChain.then(() => pushDirty(onProgress));
+    pushChain = run.catch(() => {/* the caller gets the error */});
+    return run;
+}
 
-        onProgress?.(0, total);
-        for (let i = 0; i < total; i += PUSH_CHUNK) {
-            const slice = sealers.slice(i, i + PUSH_CHUNK).map((seal) => seal());
-            await trpc.entries.push.mutate({ records: slice.map((x) => x.record) });
-            for (const x of slice) x.clear();
-            onProgress?.(Math.min(i + slice.length, total), total);
-            if (i + PUSH_CHUNK < total) await new Promise((resolve) => setTimeout(resolve, 0));
-        }
-    } finally {
-        pushing = false;
+async function pushDirty(onProgress?: (sent: number, total: number) => void): Promise<void> {
+    const dek = getDEK();
+    if (!dek) return;
+    await loadStore();
+    // Defer the (CPU-heavy) sealing to the chunk loop so a big push doesn't freeze
+    // the JS thread up front: each chunk is sealed right before it's uploaded, and
+    // we yield between chunks so the progress bar repaints.
+    // `clear` leaves the flag set if the record changed while its batch was in
+    // flight (every write replaces the object), so the new value is sent too.
+    type Sealer = () => { record: PushRecord; clear: () => void };
+    const sealers: Sealer[] = [];
+    for (const id of [...dirty]) {
+        if (!store[id]) continue;
+        sealers.push(() => {
+            const e = store[id];
+            const sealed = sealEntry(dek, { date: e.date, hour: e.hour, activity: e.activity, feeling: e.feeling, source: e.source });
+            const clear = () => { if (store[id] === e) { dirty.delete(id); diskEntries.add(id); } };
+            return { record: { cellId: id, ciphertext: sealed.ciphertext, nonce: sealed.nonce, deleted: e.deleted, updatedAt: e.updatedAt }, clear };
+        });
+    }
+    for (const d of [...noteDirty]) {
+        if (!notes[d]) continue;
+        sealers.push(() => {
+            const n = notes[d];
+            const sealed = sealNote(dek, { date: d, note: n.text });
+            const clear = () => { if (notes[d] === n) { noteDirty.delete(d); diskNotes.add(d); } };
+            return { record: { cellId: noteCellId(dek, d), ciphertext: sealed.ciphertext, nonce: sealed.nonce, deleted: !n.text, updatedAt: n.updatedAt }, clear };
+        });
+    }
+    if (taxonomyDirty()) {
+        sealers.push(() => {
+            const record = taxonomySealedRecord(dek);
+            return { record, clear: () => markTaxonomyClean(record.updatedAt) };
+        });
+    }
+    const total = sealers.length;
+    if (total === 0) return;
+
+    onProgress?.(0, total);
+    for (let i = 0; i < total; i += PUSH_CHUNK) {
+        const slice = sealers.slice(i, i + PUSH_CHUNK).map((seal) => seal());
+        await trpc.entries.push.mutate({ records: slice.map((x) => x.record) });
+        for (const x of slice) x.clear();
+        await persist();
+        onProgress?.(Math.min(i + slice.length, total), total);
+        if (i + PUSH_CHUNK < total) await new Promise((resolve) => setTimeout(resolve, 0));
     }
 }
 
@@ -742,7 +799,7 @@ async function runSync(onProgress?: (done: number, total: number, phase?: "push"
             } else {
                 const existing = notes[p.date];
                 if (existing && existing.updatedAt >= r.updatedAt) continue;
-                if (r.deleted || !p.note) delete notes[p.date];
+                if (r.deleted || !p.note) { delete notes[p.date]; noteDirty.delete(p.date); }
                 else notes[p.date] = { text: p.note, updatedAt: r.updatedAt };
                 diskNotes.add(p.date);
                 changed = true;
@@ -782,7 +839,7 @@ async function runSync(onProgress?: (done: number, total: number, phase?: "push"
 }
 
 /** Full two-way reconcile for the manual "Sync now": push EVERY local cell/note (not
- *  just the in-memory dirty set, which is lost if the app was killed before a push) so
+ *  just the flagged ones) so
  *  anything on this device but missing/edited on the server is uploaded; then reset the
  *  incremental cursor so the pull returns EVERY server cell and merge by LWW. This
  *  repairs gaps the cursor-based sync can't: cells whose received_at fell below the
@@ -791,10 +848,11 @@ async function runSync(onProgress?: (done: number, total: number, phase?: "push"
  *  (updated_at) makes the re-push idempotent. */
 export async function fullResync(onProgress?: (done: number, total: number, phase?: "push" | "pull") => void): Promise<void> {
     await loadStore();
-    for (const id in store) dirty.add(id);
-    for (const d in notes) noteDirty.add(d);
+    for (const id in store) { dirty.add(id); diskEntries.add(id); }
+    for (const d in notes) { noteDirty.add(d); diskNotes.add(d); }
     cursor = 0;
     cursorId = "";
     diskCursor = true;
+    await persist();
     await sync(onProgress);
 }

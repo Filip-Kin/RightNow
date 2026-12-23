@@ -24,7 +24,7 @@ mock.module("./activities", () => ({
   subscribeTaxonomy: () => () => {}, taxonomyDirty: () => false, taxonomySealedRecord: () => ({}),
 }));
 
-const { importEntries, clearStore, getAllEntries } = await import("./entries");
+const { importEntries, clearStore, getAllEntries, push } = await import("./entries");
 const filledMod = await import("./filledHours");
 
 const N = 35_000;
@@ -76,6 +76,7 @@ test("35k-entry restore finishes fast, in one flush, with bounded memory", async
 test("restoring the same backup again writes and pushes nothing", async () => {
   const items = fixture();
   await importEntries(items);
+  await push(); // the upload clears each row's flag on disk
   flushed.length = 0;
   await importEntries(items);
   expect(flushed).toEqual([]);

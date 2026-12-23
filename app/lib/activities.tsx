@@ -107,16 +107,20 @@ function withSleep(list: ActivityDef[]): ActivityDef[] {
   return list.some((a) => a.index === 0) ? list : [DEFAULT_ACTIVITIES[0], ...list];
 }
 
+// The un-pushed flag is stored beside the config in one write. It is local only:
+// the sealed record is built from `config`, which never carries it.
 async function persist() {
-  await AsyncStorage.setItem(STORE_KEY, JSON.stringify(config));
+  await AsyncStorage.setItem(STORE_KEY, JSON.stringify({ ...config, dirty }));
 }
 
 export async function loadTaxonomy(): Promise<void> {
   if (loaded) return;
   const raw = await AsyncStorage.getItem(STORE_KEY);
   if (raw) {
-    const parsed = JSON.parse(raw) as TaxonomyConfig;
+    const parsed = JSON.parse(raw) as TaxonomyConfig & { dirty?: boolean };
     config = { version: 1, activities: sortByIndex(withSleep(parsed.activities ?? DEFAULT_ACTIVITIES)), updatedAt: parsed.updatedAt ?? 0 };
+    // Saved before the flag existed: push any user-edited config once.
+    dirty = parsed.dirty ?? config.updatedAt > 0;
   }
   loaded = true;
   emit();
@@ -198,8 +202,11 @@ export function taxonomySealedRecord(dek: Uint8Array): ConfigRecord {
   return { cellId: configCellId(dek), ciphertext: sealed.ciphertext, nonce: sealed.nonce, deleted: false, updatedAt: config.updatedAt };
 }
 
-export function markTaxonomyClean() {
+/** The server accepted the config stamped `sentAt`; a later edit stays flagged. */
+export function markTaxonomyClean(sentAt: number) {
+  if (config.updatedAt !== sentAt) return;
   dirty = false;
+  void persist();
 }
 
 /** Merge a pulled config cell (LWW by updatedAt). Returns true if local changed. */
@@ -207,6 +214,7 @@ export function applyPulledConfig(dek: Uint8Array, record: { ciphertext: string;
   if (record.updatedAt <= config.updatedAt) return false;
   const pulled = openJson<TaxonomyConfig>(dek, { ciphertext: record.ciphertext, nonce: record.nonce });
   config = { version: 1, activities: sortByIndex(withSleep(pulled.activities ?? [])), updatedAt: record.updatedAt };
+  dirty = false;
   void persist();
   emit();
   return true;

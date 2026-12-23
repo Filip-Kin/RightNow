@@ -11,13 +11,14 @@
 //     foreground / after each entry change, so the overlay never re-asks a filled hour.
 //   - It arms/disarms the native AlarmManager via the QuickLog native module.
 // The expo-background-fetch task is the Doze safety-net that drains the quick-log
-// queue (and refreshes the ledger) when the instant headless wake is throttled.
+// queue when the instant headless wake is throttled, and pushes anything not yet
+// on the server. It stays registered whether or not the nudge is on.
 import * as BackgroundFetch from "expo-background-fetch";
 import * as TaskManager from "expo-task-manager";
 import { File, Paths } from "expo-file-system";
 import { NativeModules, Platform } from "react-native";
 import { getConfig } from "./config";
-import { subscribeEntries, seedFilledFromStore, loadStore } from "./entries";
+import { subscribeEntries, seedFilledFromStore, loadStore, flushPending } from "./entries";
 import { trimFilled } from "./filledHours";
 
 const HOURLY_TASK = "right-now-hourly-update";
@@ -78,21 +79,18 @@ export async function requestOverlayPermission(): Promise<void> {
   try { await QuickLog?.requestOverlayPermission(); } catch { /* ignore */ }
 }
 
-// #region background safety-net (drain queue + advance streak under Doze)
+// #region background safety-net (drain queue + push un-synced changes under Doze)
 if (Platform.OS !== "web") {
   TaskManager.defineTask(HOURLY_TASK, async () => {
     try {
-      const cfg = getConfig();
-      if (!cfg?.hourlyReminderEnabled) return BackgroundFetch.BackgroundFetchResult.NoData;
-      // Drain any overlay/watch answers (also refreshes the streak baseline below).
-      try {
-        const { restoreSession } = await import("./auth");
-        const { drainQuickLogQueue } = await import("./quickLog");
-        await restoreSession();
-        await drainQuickLogQueue();
-      } catch { /* leave queue for next wake */ }
+      const { restoreSession } = await import("./auth");
+      const { drainQuickLogQueue } = await import("./quickLog");
+      await restoreSession(); // load the cached DEK into this JS context
+      await drainQuickLogQueue(); // overlay/watch answers
+      await flushPending(); // loads the store; sends what is flagged, queue or not
       return BackgroundFetch.BackgroundFetchResult.NewData;
-    } catch {
+    } catch (e) {
+      console.error("[background] hourly task failed:", e);
       return BackgroundFetch.BackgroundFetchResult.Failed;
     }
   });
@@ -107,12 +105,6 @@ async function registerTask() {
       startOnBoot: true,
     });
   } catch { /* unavailable (web) */ }
-}
-
-async function unregisterTask() {
-  try {
-    if (await TaskManager.isTaskRegisteredAsync(HOURLY_TASK)) await BackgroundFetch.unregisterTaskAsync(HOURLY_TASK);
-  } catch { /* ignore */ }
 }
 // #endregion
 
@@ -134,7 +126,7 @@ export async function refreshHourlyReminder(now: number = Date.now()): Promise<v
     if (!enabled) {
       writeReminder({ enabled: false, cap });
       await QuickLog?.disarm().catch(() => {});
-      await unregisterTask();
+      await registerTask(); // the sync safety-net runs with the nudge off too
       return;
     }
 

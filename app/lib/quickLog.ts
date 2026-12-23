@@ -15,7 +15,7 @@
 import { File, Paths } from "expo-file-system";
 import { NativeModules } from "react-native";
 import { getActivities, subscribeTaxonomy } from "./activities";
-import { importEntries, fillTransit, push } from "./entries";
+import { importEntries, fillTransit, flushPending, push } from "./entries";
 import { reloadFilled, trimFilled } from "./filledHours";
 import { isTransitActive } from "./timezone";
 
@@ -104,6 +104,9 @@ export async function drainQuickLogQueue(): Promise<number> {
     const queue = await readJson<PendingAnswer[]>(QUEUE_FILE);
     if (!queue || queue.length === 0) {
       trimFilled();
+      // Every app start and wake comes through here: send anything an earlier
+      // run wrote but never got to the server (no-op when locked).
+      await flushPending();
       return 0;
     }
     const consumed = queue.length;
@@ -123,8 +126,9 @@ export async function drainQuickLogQueue(): Promise<number> {
     const after = (await readJson<PendingAnswer[]>(QUEUE_FILE)) ?? [];
     writeJson(QUEUE_FILE, after.slice(consumed));
     return consumed;
-  } catch {
+  } catch (e) {
     // Locked or offline: leave the queue intact for the next drain.
+    console.error("[quicklog] drain failed:", e);
     return 0;
   } finally {
     draining = false;
