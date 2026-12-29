@@ -9,7 +9,7 @@ import QRCode from "react-native-qrcode-svg";
 import { parseConnectString } from "rightnow-client/grant-crypto";
 import { QrScanner } from "@/components/QrScanner";
 import { ScreenContainer } from "@/components/ScreenContainer";
-import { syncFresh } from "@/lib/entries";
+import { sync, syncFresh } from "@/lib/entries";
 import { addApp, refreshGrants, removeApp, useApps, type ConnectedApp } from "@/lib/grantStore";
 import { fieldsLabel, parseStartDate } from "@/lib/grants";
 import { useConfig } from "@/lib/config";
@@ -64,6 +64,7 @@ export default function ConnectedApps() {
       console.error("[grants] list failed:", reasonOf(e));
       setListError(`Refresh failed: ${reasonOf(e)}`);
     });
+    void sync(); // sends anything still waiting, and a history left unfinished
     return reset;
   }, []));
 
@@ -109,9 +110,11 @@ export default function ConnectedApps() {
   const lastRead = (at: number | null) => at
     ? `Last read ${new Date(at).toLocaleString([], { month: "short", day: "numeric", hour: "numeric", minute: "2-digit", hour12: !config.hour24 })}`
     : "Never read";
-  const sending = (a: ConnectedApp) => a.progress
-    ? `Sending ${a.progress.done} / ${a.progress.total}`
-    : a.waiting ? "Waiting for sync" : null;
+  const sending = (a: ConnectedApp) => {
+    const count = a.progress ? ` ${a.progress.done} / ${a.progress.total}` : "";
+    if (!a.complete) return `Sending history${count}`;
+    return count ? `Sending${count}` : null;
+  };
   const name = connectName(code);
 
   const toggle = (label: string, value: boolean, onChange?: (v: boolean) => void) => (

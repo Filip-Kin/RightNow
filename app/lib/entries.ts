@@ -18,11 +18,12 @@ import {
     applyPulledConfig, getActivities, loadTaxonomy, markTaxonomyClean,
     subscribeTaxonomy, taxonomyDirty, taxonomySealedRecord, taxonomyUpdatedAt,
 } from "./activities";
-import { dbLoadAll, dbFlush, dbClearAll, type DbEntry, type DbNote } from "./entryDb";
+import { dbLoadAll, dbFlush, dbClearAll, dbFirstPull, dbSetFirstPull, type DbEntry, type DbNote } from "./entryDb";
 import { markFilled, markFilledMany, clearFilled, trimFilled } from "./filledHours";
 import { getConfig } from "./config";
 import {
-    backfillGrants, flagGrantChanges, flushGrants, pendingBackfills, registerGrantSource, resetGrants,
+    backfillGrants, dueBackfills, flagGrantChanges, flagKnownGrants, flushGrants, refreshGrants,
+    registerGrantSource, resetGrants,
 } from "./grantStore";
 import type { Change } from "./grants";
 import { CIPHERTEXT_MAX } from "./recordLimit";
@@ -812,10 +813,19 @@ async function runSync(onProgress?: (done: number, total: number, phase?: "push"
     await loadStore();
     // eslint-disable-next-line no-console
     if (__DEV__) console.warn(`[sync] start cursor=${cursor} storeSize=${Object.keys(store).length} dirty=${dirty.size}`);
+    // The first download of an account brings nothing new to a connected app
+    // (its history is sent by dueBackfills), so it is not forwarded to them.
+    const firstPull = await dbFirstPull().catch((e) => {
+        console.error("[grants] first pull state unread:", e);
+        return "pending" as const;
+    });
+    const initial = firstPull !== "done" && (firstPull === "pending" || (!cursor && !Object.keys(store).length));
+    if (initial) await dbSetFirstPull("pending");
     await pushCells((sent, ptotal) => report(sent, ptotal, "push"));
     // Read before the pull: an app added while it runs waits for the next sync,
     // whose pull is sure to include everything logged before it was added.
-    const backfills = await pendingBackfills().catch((e) => {
+    await refreshGrants().catch((e) => console.error("[grants] list failed:", e));
+    const backfills = await dueBackfills().catch((e) => {
         console.error("[grants] backfill check failed:", e);
         return [];
     });
@@ -835,6 +845,9 @@ async function runSync(onProgress?: (done: number, total: number, phase?: "push"
         if (__DEV__) console.warn(`[sync] page since=${cursor}/${cursorId} -> records=${res.records.length} total=${res.total} hasMore=${res.hasMore}`);
         if (firstPage) { grandTotal = res.total; report(0, grandTotal, "pull"); firstPage = false; }
         let changed = false;
+        // Changes received here go to connected apps too: the device that made
+        // them may run a version without connected apps.
+        const received: Change[] = [];
         const pageFilled: { date: string; hour: number }[] = [];
         for (const r of res.records) {
             processed++;
@@ -846,7 +859,10 @@ async function runSync(onProgress?: (done: number, total: number, phase?: "push"
             }
             // The taxonomy config rides the same table as one reserved cell; route it.
             if (r.cellId === cfgId) {
-                if (applyPulledConfig(dek, r)) changed = true;
+                if (applyPulledConfig(dek, r)) {
+                    changed = true;
+                    received.push({ kind: "taxonomy" });
+                }
                 continue;
             }
             let p: EntryPayload | NotePayload;
@@ -863,6 +879,7 @@ async function runSync(onProgress?: (done: number, total: number, phase?: "push"
                     source: p.source, updatedAt: r.updatedAt, deleted: r.deleted,
                 };
                 diskEntries.add(r.cellId);
+                received.push({ kind: "entry", cellId: r.cellId, date: p.date });
                 // Reflect a hour logged on another device / the web into the shared
                 // ledger so the overlay + watch stop asking for it here.
                 // Collected per page: a markFilled per record is O(n^2) on a big pull.
@@ -877,9 +894,12 @@ async function runSync(onProgress?: (done: number, total: number, phase?: "push"
                 notes[p.date] = { text, updatedAt: r.updatedAt };
                 if (!text) noteDirty.delete(p.date);
                 diskNotes.add(p.date);
+                received.push({ kind: "note", date: p.date });
                 changed = true;
             }
         }
+        // Before the cursor is stored, so a process that ends here pulls them again.
+        if (!initial && received.length) await flagKnownGrants(received);
         markFilledMany(pageFilled);
         cursor = res.cursor;
         cursorId = res.cursorId;
@@ -889,6 +909,7 @@ async function runSync(onProgress?: (done: number, total: number, phase?: "push"
         await persist();
     }
     report(processed, grandTotal, "pull");
+    if (firstPull !== "done") await dbSetFirstPull("done");
     // Reconcile the shared ask-ledger with the freshly-merged store, and drop stale
     // rows so it can't grow unbounded.
     seedFilledFromStore();

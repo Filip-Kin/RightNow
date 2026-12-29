@@ -2,8 +2,9 @@
 // grant store, an in-memory server, and the SDK reading what was sent. A
 // "restart" is a fresh import of the modules over the same storage.
 import { Database, type SQLQueryBindings } from "bun:sqlite";
-import { afterAll, beforeEach, expect, mock, test } from "bun:test";
-import { connectString, generateKeypair } from "rightnow-client/grant-crypto";
+import { afterEach, beforeEach, expect, mock, test } from "bun:test";
+import { connectString, generateKeypair, type SealedRecord } from "rightnow-client/grant-crypto";
+import { sealEntry, sealNote } from "./crypto";
 import { RightNowClient, type GrantRecord } from "../../sdk/src/client";
 
 let sqlite = new Database(":memory:");
@@ -33,35 +34,54 @@ mock.module("@react-native-async-storage/async-storage", () => ({
 }));
 
 // #region the server, in memory
-interface Rec { recordId: string; ciphertext: string; nonce: string; deleted: boolean; updatedAt: number }
+type Rec = SealedRecord;
 interface ServerGrant {
-    id: string; wrappedKey: unknown; ownerBlob: unknown; createdAt: number; lastPullAt: number | null;
+    id: string; wrappedKey: unknown; ownerBlob: unknown; createdAt: number; lastPullAt: number | null; backfillComplete: boolean;
     records: Map<string, Rec>; log: string[];
 }
 const serverGrants = new Map<string, ServerGrant>();
 let listDown = false;
 let pushDown = false;
+let completeDown = false;
+let pushesAllowed = Infinity; // grant pushes that succeed before the line drops
+// Pages the next entries pull returns (cells another device wrote), and the
+// cells this device pushed.
+interface Cell { cellId: string; ciphertext: string; nonce: string; deleted: boolean; updatedAt: number }
+let remote: Cell[][] = [];
+let remoteFailsAfter = Infinity;
+let cellPushes: Cell[] = [];
 const gone = () => Object.assign(new Error("Unknown or revoked connected app"), { data: { code: "NOT_FOUND" } });
 mock.module("./trpc", () => ({
     setAuthToken: () => {},
     trpc: {
         entries: {
-            push: { mutate: async () => ({ ok: true }) },
-            pull: { query: async () => ({ records: [], total: 0, hasMore: false, cursor: 0, cursorId: "" }) },
+            push: { mutate: async ({ records }: { records: Cell[] }) => { cellPushes.push(...records); return { ok: true }; } },
+            pull: { query: async ({ since }: { since?: number }) => {
+                if (remoteFailsAfter-- <= 0) throw new Error("network request failed");
+                const records = remote.shift() ?? [];
+                return { records, total: 0, hasMore: remote.length > 0, cursor: (since ?? 0) + records.length, cursorId: "" };
+            } },
         },
         grants: {
             create: { mutate: async (input: { wrappedKey: unknown; ownerBlob: unknown }) => {
                 const id = `g${serverGrants.size + 1}`;
-                serverGrants.set(id, { id, wrappedKey: input.wrappedKey, ownerBlob: input.ownerBlob, createdAt: serverGrants.size, lastPullAt: null, records: new Map(), log: [] });
+                serverGrants.set(id, { id, wrappedKey: input.wrappedKey, ownerBlob: input.ownerBlob, createdAt: Date.now(), lastPullAt: null, backfillComplete: false, records: new Map(), log: [] });
                 return { grantId: id };
             } },
             list: { query: async () => {
                 if (listDown) throw new Error("network request failed");
                 return [...serverGrants.values()].map(({ records, log, ...row }) => row);
             } },
+            backfillComplete: { mutate: async ({ grantId }: { grantId: string }) => {
+                if (completeDown) throw new Error("network request failed");
+                const g = serverGrants.get(grantId);
+                if (!g) throw gone();
+                g.backfillComplete = true;
+                return { ok: true };
+            } },
             revoke: { mutate: async ({ grantId }: { grantId: string }) => { serverGrants.delete(grantId); return { ok: true }; } },
             push: { mutate: async ({ grantId, records }: { grantId: string; records: Rec[] }) => {
-                if (pushDown) throw new Error("network request failed");
+                if (pushDown || pushesAllowed-- <= 0) throw new Error("network request failed");
                 const g = serverGrants.get(grantId);
                 if (!g) throw gone();
                 expect(records.length).toBeLessThanOrEqual(500);
@@ -125,8 +145,18 @@ async function consumer(grant: string) {
     return records;
 }
 const hours = (records: GrantRecord[]) => records
-    .flatMap((r) => (r.kind === "entry" ? [`${r.date} ${r.hour} ${r.activity} ${r.feeling} ${r.deleted}`] : []))
+    .flatMap((r) => (r.kind === "entry" ? [`${r.date} ${r.hour} ${r.activity} ${r.feeling}`] : []))
     .sort();
+const deletions = (records: GrantRecord[]) => records.filter((r) => r.deleted).map((r) => r.recordId);
+const idOf = (records: GrantRecord[], date: string, hour: number) =>
+    records.find((r) => r.kind === "entry" && r.date === date && r.hour === hour)!.recordId;
+
+/** Cells as another device (an old app version) would have pushed them. */
+let cells = 0;
+const remoteEntry = (date: string, hour: number, activity: number, deleted = false): Cell =>
+    ({ cellId: `remote-${date}-${hour}`, ...sealEntry(DEK, { date, hour, activity, feeling: 2, source: "manual" }), deleted, updatedAt: 2_000_000_000_000 + ++cells });
+const remoteNote = (date: string, text: string): Cell =>
+    ({ cellId: `remote-note-${date}`, ...sealNote(DEK, { date, note: text }), deleted: !text, updatedAt: 2_000_000_000_000 + ++cells });
 
 beforeEach(() => {
     sqlite = new Database(":memory:");
@@ -134,9 +164,20 @@ beforeEach(() => {
     serverGrants.clear();
     listDown = false;
     pushDown = false;
+    completeDown = false;
+    pushesAllowed = Infinity;
+    remote = [];
+    remoteFailsAfter = Infinity;
+    cellPushes = [];
 });
 let last: App | undefined;
-afterAll(() => last?.grants.resetGrants());
+// Let each test's debounced push (400 ms) run against its own server before the
+// next test, or the next file, takes over the shared mocks.
+afterEach(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 450));
+    // One test drops a table on purpose, so the wipe may fail there.
+    await last?.entries.clearStore().catch(() => {});
+});
 
 test("adding an app sends the history in scope, then each change", async () => {
     const app = (last = await boot());
@@ -152,20 +193,25 @@ test("adding an app sends the history in scope, then each change", async () => {
     await app.entries.syncFresh();
     await settle(app);
     let seen = await consumer(grant);
-    expect(hours(seen)).toEqual(["2026-10-2 2 6 undefined false"]);
+    expect(hours(seen)).toEqual(["2026-10-2 2 6 undefined"]);
+    expect(serverGrants.get("g1")!.backfillComplete).toBe(true);
+    expect(app.grants.getApps()[0].complete).toBe(true);
+    const cleared = idOf(seen, "2026-10-2", 2);
     expect(seen.map((r) => r.kind).sort()).toEqual(["entry", "taxonomy"]);
-    expect(app.grants.getApps()[0]).toMatchObject({ name: "Dash", waiting: false, error: null });
+    expect(app.grants.getApps()[0]).toMatchObject({ name: "Dash", complete: true, error: null });
 
     await app.entries.setEntry("2026-10-3", 5, 2, 1);
     await app.entries.setEntry("2026-10-2", 2, null, null); // cleared
     await app.entries.setEntry("2026-10-1", 1, 9, 1); // before the start date
     await app.entries.push();
     seen = await consumer(grant);
-    expect(hours(seen)).toEqual(["2026-10-2 2 null undefined true", "2026-10-3 5 2 undefined false"]);
+    expect(hours(seen)).toEqual(["2026-10-3 5 2 undefined"]);
+    expect(deletions(seen)).toEqual([cleared]);
+    const added = idOf(seen, "2026-10-3", 5);
 
     await app.entries.deleteRange("2026-10-3", "2026-10-3");
     await app.entries.push();
-    expect(hours(await consumer(grant))).toContain("2026-10-3 5 null undefined true");
+    expect(deletions(await consumer(grant)).sort()).toEqual([cleared, added].sort());
 });
 
 test("notes, feelings and the activity list reach an app that may see them", async () => {
@@ -178,7 +224,7 @@ test("notes, feelings and the activity list reach an app that may see them", asy
     await app.entries.push();
     const seen = await consumer(grant);
     expect(seen.find((r) => r.kind === "note")).toMatchObject({ date: "2026-10-4", text: "note text" });
-    expect(hours(seen)).toEqual(["2026-10-4 8 11 5 false"]);
+    expect(hours(seen)).toEqual(["2026-10-4 8 11 5"]);
     const taxonomy = seen.find((r) => r.kind === "taxonomy");
     expect(taxonomy?.kind === "taxonomy" && taxonomy.activities.some((a) => a.name === "Climbing")).toBe(true);
 });
@@ -202,7 +248,7 @@ test("a device that learns of an app elsewhere sends its own changes, no history
     await other.entries.push();
     await other.entries.syncFresh();
     await settle(other);
-    expect(hours(await consumer(grant))).toEqual(["2026-10-5 9 1 1 false", "2026-9-1 1 3 null false"]);
+    expect(hours(await consumer(grant))).toEqual(["2026-10-5 9 1 1", "2026-9-1 1 3 null"]);
     expect(sqlite.query("SELECT dirty FROM entries WHERE dirty = 1").all()).toEqual([]);
     expect(serverGrants.get("g1")!.log).toHaveLength(2);
 });
@@ -251,4 +297,135 @@ test("a failing grant table does not stop the account's own push", async () => {
     await app.entries.push();
     // The cell went to the server but stays flagged, to be offered to the app later.
     expect(sqlite.query("SELECT dirty FROM entries").get()).toEqual({ dirty: 1 });
+});
+
+/** The same account on another device: empty storage, everything on the server. */
+async function otherDevice() {
+    last?.grants.resetGrants();
+    sqlite = new Database(":memory:");
+    kv.clear();
+    cellPushes = [];
+    return (last = await boot());
+}
+const age = (id: string) => { serverGrants.get(id)!.createdAt = Date.now() - 11 * 60_000; };
+
+test("changes received from another device are forwarded, and never pushed back", async () => {
+    const app = (last = await boot());
+    const grant = await app.grants.addApp(code, all);
+    await app.entries.syncFresh();
+    await settle(app);
+    cellPushes = [];
+
+    remote = [[remoteEntry("2026-10-8", 1, 3), remoteNote("2026-10-8", "from the phone")]];
+    await app.entries.syncFresh();
+    await settle(app);
+    let seen = await consumer(grant);
+    expect(hours(seen)).toEqual(["2026-10-8 1 3 2"]);
+    expect(seen.find((r) => r.kind === "note")).toMatchObject({ text: "from the phone" });
+
+    const id = idOf(seen, "2026-10-8", 1);
+    remote = [[remoteEntry("2026-10-8", 1, 3, true)]];
+    await app.entries.syncFresh();
+    await settle(app);
+    seen = await consumer(grant);
+    expect(deletions(seen)).toEqual([id]);
+
+    // Forwarding marks nothing for the account's own push, so it cannot loop.
+    await app.entries.push();
+    expect(cellPushes).toEqual([]);
+    expect(sqlite.query("SELECT COUNT(*) AS n FROM entries WHERE dirty = 1").get()).toEqual({ n: 0 });
+});
+
+test("a received change respects the scope", async () => {
+    const app = (last = await boot());
+    const grant = await app.grants.addApp(code, { ...all, feeling: false, notes: false, fromDate: "2026-10-9" });
+    await app.entries.syncFresh();
+    await settle(app);
+    remote = [[remoteEntry("2026-10-8", 1, 3), remoteEntry("2026-10-9", 1, 3), remoteNote("2026-10-9", "private")]];
+    await app.entries.syncFresh();
+    await settle(app);
+    const seen = await consumer(grant);
+    expect(hours(seen)).toEqual(["2026-10-9 1 3 undefined"]);
+    expect(seen.filter((r) => r.kind === "note")).toEqual([]);
+});
+
+test("the first download of a device is not sent again for a complete history", async () => {
+    const creator = (last = await boot());
+    await creator.grants.addApp(code, all);
+    await creator.entries.syncFresh();
+    await settle(creator);
+    expect(serverGrants.get("g1")!.backfillComplete).toBe(true);
+    age("g1");
+    const sent = serverGrants.get("g1")!.log.length;
+
+    const other = await otherDevice();
+    // Two pages, the line drops after the first, and the rest comes later.
+    remote = [[remoteEntry("2026-10-1", 1, 3)], [remoteEntry("2026-10-1", 2, 3)]];
+    remoteFailsAfter = 1;
+    await other.entries.syncFresh();
+    remoteFailsAfter = Infinity;
+    await other.entries.syncFresh();
+    await settle(other);
+    expect(other.entries.getAllEntries()).toHaveLength(2);
+    expect(serverGrants.get("g1")!.log).toHaveLength(sent);
+
+    // From then on, what it receives is forwarded.
+    remote = [[remoteEntry("2026-10-1", 3, 3)]];
+    await other.entries.syncFresh();
+    await settle(other);
+    expect(serverGrants.get("g1")!.log).toHaveLength(sent + 1);
+});
+
+test("a history its creator left half sent is finished by another device after 10 minutes", async () => {
+    const creator = (last = await boot());
+    const items = Array.from({ length: 700 }, (_, i) => ({ date: `2026-9-${1 + Math.floor(i / 24)}`, hour: i % 24, activity: 3 }));
+    await creator.entries.importEntries(items);
+    await creator.entries.push();
+    const account = cellPushes.map(({ cellId, ciphertext, nonce, deleted, updatedAt }) => ({ cellId, ciphertext, nonce, deleted, updatedAt }));
+    pushesAllowed = 1;
+    const grant = await creator.grants.addApp(code, all);
+    await creator.entries.syncFresh();
+    await settle(creator); // the creator never comes back
+    expect(serverGrants.get("g1")!.records.size).toBe(500);
+    expect(serverGrants.get("g1")!.backfillComplete).toBe(false);
+
+    pushesAllowed = Infinity;
+    const other = await otherDevice();
+    remote = [account];
+    await other.entries.syncFresh();
+    await settle(other);
+    // Younger than 10 minutes: the creator may still be sending.
+    expect(serverGrants.get("g1")!.records.size).toBe(500);
+    expect(other.grants.getApps()[0].complete).toBe(false);
+
+    age("g1");
+    completeDown = true;
+    await other.entries.syncFresh();
+    await settle(other);
+    expect((await consumer(grant)).length).toBe(701);
+    expect(serverGrants.get("g1")!.backfillComplete).toBe(false);
+    const sent = serverGrants.get("g1")!.log.length;
+
+    // The mark that failed is retried without gathering or sending again.
+    completeDown = false;
+    await other.entries.syncFresh();
+    await settle(other);
+    expect(serverGrants.get("g1")!.backfillComplete).toBe(true);
+    expect(other.grants.getApps()[0].complete).toBe(true);
+    expect(serverGrants.get("g1")!.log).toHaveLength(sent);
+});
+
+test("a device that gathered a history waits 10 minutes before doing it again", async () => {
+    const app = (last = await boot());
+    await app.entries.importEntries([{ date: "2026-10-1", hour: 1, activity: 3 }]);
+    await app.grants.addApp(code, all);
+    age("g1");
+    await app.grants.refreshGrants();
+    const now = Date.now();
+    await app.grants.backfillGrants(["g1"]);
+    await app.grants.flushGrants();
+    serverGrants.get("g1")!.backfillComplete = false; // as if the mark were lost
+    await app.grants.refreshGrants();
+    expect(await app.grants.dueBackfills(now + 9 * 60_000)).toEqual([]);
+    expect(await app.grants.dueBackfills(now + 12 * 60_000)).toEqual(["g1"]);
 });

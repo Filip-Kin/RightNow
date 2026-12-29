@@ -56,7 +56,9 @@ function getDb(): Promise<SQLite.SQLiteDatabase> {
         CREATE TABLE IF NOT EXISTS grants (
           id TEXT PRIMARY KEY NOT NULL,
           row TEXT NOT NULL,
-          backfill INTEGER NOT NULL DEFAULT 0
+          backfill INTEGER NOT NULL DEFAULT 0,
+          sending INTEGER NOT NULL DEFAULT 0,
+          checked_at INTEGER NOT NULL DEFAULT 0
         );
         CREATE TABLE IF NOT EXISTS grant_dirty (
           grant_id TEXT NOT NULL,
@@ -174,23 +176,54 @@ export async function dbClearAll(): Promise<void> {
   await exclusive(() => db.execAsync("DELETE FROM entries; DELETE FROM notes; DELETE FROM meta; DELETE FROM grants; DELETE FROM grant_dirty;"));
 }
 
-// #region connected apps (see lib/grantStore)
-export async function dbGrantsLoad(): Promise<{ grants: { id: string; row: string; backfill: boolean }[]; dirty: { grantId: string; key: string }[] }> {
+// #region first pull
+/** "pending" while this device downloads the account for the first time, "done"
+ *  once a pull has completed. Cleared with the rest of the store. */
+export type FirstPull = "pending" | "done";
+
+export async function dbFirstPull(): Promise<FirstPull | null> {
   const db = await getDb();
-  const grants = await db.getAllAsync<{ id: string; row: string; backfill: number }>("SELECT id, row, backfill FROM grants");
+  const row = await db.getFirstAsync<{ value: string }>("SELECT value FROM meta WHERE key = 'firstPull'");
+  return (row?.value as FirstPull | undefined) ?? null;
+}
+
+export async function dbSetFirstPull(value: FirstPull): Promise<void> {
+  const db = await getDb();
+  await exclusive(() => db.runAsync(
+    "INSERT INTO meta (key, value) VALUES ('firstPull', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+    [value],
+  ));
+}
+// #endregion
+
+// #region connected apps (see lib/grantStore)
+export interface GrantState {
+  backfill: boolean; // created here, history not gathered yet
+  sending: boolean; // history gathered here, not yet all accepted
+  checkedAt: number; // when this device last gathered the history (0 = never)
+}
+export type DbGrant = GrantState & { id: string; row: string };
+
+export async function dbGrantsLoad(): Promise<{ grants: DbGrant[]; dirty: { grantId: string; key: string }[] }> {
+  const db = await getDb();
+  const grants = await db.getAllAsync<{ id: string; row: string; backfill: number; sending: number; checked_at: number }>(
+    "SELECT id, row, backfill, sending, checked_at FROM grants",
+  );
   const dirty = await db.getAllAsync<{ grant_id: string; key: string }>("SELECT grant_id, key FROM grant_dirty");
   return {
-    grants: grants.map((g) => ({ id: g.id, row: g.row, backfill: !!g.backfill })),
+    grants: grants.map((g) => ({ id: g.id, row: g.row, backfill: !!g.backfill, sending: !!g.sending, checkedAt: g.checked_at })),
     dirty: dirty.map((d) => ({ grantId: d.grant_id, key: d.key })),
   };
 }
 
-const PUT_GRANT = `INSERT INTO grants (id, row, backfill) VALUES (?, ?, ?)
-  ON CONFLICT(id) DO UPDATE SET row=excluded.row, backfill=excluded.backfill`;
+const PUT_GRANT = `INSERT INTO grants (id, row, backfill, sending, checked_at) VALUES (?, ?, ?, ?, ?)
+  ON CONFLICT(id) DO UPDATE SET row=excluded.row, backfill=excluded.backfill, sending=excluded.sending, checked_at=excluded.checked_at`;
 
-export async function dbGrantPut(id: string, row: string, backfill: boolean): Promise<void> {
+const grantParams = (g: DbGrant) => [g.id, g.row, g.backfill ? 1 : 0, g.sending ? 1 : 0, g.checkedAt];
+
+export async function dbGrantPut(grant: DbGrant): Promise<void> {
   const db = await getDb();
-  await exclusive(() => db.runAsync(PUT_GRANT, [id, row, backfill ? 1 : 0]));
+  await exclusive(() => db.runAsync(PUT_GRANT, grantParams(grant)));
 }
 
 export async function dbGrantDrop(id: string): Promise<void> {
@@ -217,13 +250,13 @@ export async function dbGrantDirtyAdd(id: string, keys: string[]): Promise<void>
   await exclusive(() => db.withTransactionAsync(() => insertKeys(db, id, keys)));
 }
 
-/** Flag the history and drop the backfill mark in one step, so a process that
- *  ends in between still knows what is left. */
-export async function dbGrantBackfilled(id: string, keys: string[], row: string): Promise<void> {
+/** Flag the history and move the grant to "sending" in one step, so a process
+ *  that ends in between still knows what is left. */
+export async function dbGrantBackfilled(grant: DbGrant, keys: string[]): Promise<void> {
   const db = await getDb();
   await exclusive(() => db.withTransactionAsync(async () => {
-    await insertKeys(db, id, keys);
-    await db.runAsync(PUT_GRANT, [id, row, 0]);
+    await insertKeys(db, grant.id, keys);
+    await db.runAsync(PUT_GRANT, grantParams(grant));
   }));
 }
 
