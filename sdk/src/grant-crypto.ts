@@ -59,6 +59,7 @@ export type RecordData = EntryData | NoteData | TaxonomyData;
 // #endregion
 
 export const toHex = bytesToHex;
+export const fromHex = hexToBytes;
 
 export const CONNECT_PREFIX = "rightnow-connect";
 export const GRANT_PREFIX = "rightnow-grant";
