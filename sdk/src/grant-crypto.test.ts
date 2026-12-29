@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import {
     connectString, deriveGrantKeys, fromBase64Url, generateGrantKey, generateGrantToken, generateKeypair,
-    grantRecordId, grantString, hashGrantToken, openRecord, parseConnectString, parseGrantString,
+    grantKeyFingerprint, grantRecordId, grantString, hashGrantToken, openRecord, parseConnectString, parseGrantString,
     sealRecord, toBase64Url, unwrapGrantKey, wrapGrantKey,
 } from "./grant-crypto";
 
@@ -39,16 +39,33 @@ describe("records", () => {
         ]).size).toBe(5);
     });
 
-    test("every hour record has the same length", () => {
-        const lengths = [entry(0, null), entry(23, 10, 5), entry(1, 123456, 0)].map((e) => sealRecord(keys, e).ciphertext.length);
+    const at = { recordId: "ab".repeat(32), updatedAt: 1_700_000_000_000 };
+    const seal = (data: Parameters<typeof sealRecord>[2]) => sealRecord(keys, at, data);
+
+    test("every hour record and every deletion has the same length", () => {
+        const lengths = [entry(0, null), entry(23, 10, 5), entry(1, 123456, 0), null].map((e) => seal(e).ciphertext.length);
         expect(new Set(lengths)).toEqual(new Set([(128 + 16) * 2]));
     });
 
     test("round trip keeps the data, without a feeling key when none was given", () => {
-        expect(openRecord(keys, sealRecord(keys, entry(5, 3, 4)))).toEqual(entry(5, 3, 4));
-        expect("feeling" in openRecord(keys, sealRecord(keys, entry(5, 3)))).toBe(false);
+        expect(openRecord(keys, seal(entry(5, 3, 4)))).toEqual(entry(5, 3, 4));
+        expect("feeling" in openRecord(keys, seal(entry(5, 3)))!).toBe(false);
         const note = { kind: "note" as const, date: "2026-1-2", text: "x".repeat(400) + " é 😀" };
-        expect(openRecord(keys, sealRecord(keys, note))).toEqual(note);
+        expect(openRecord(keys, seal(note))).toEqual(note);
+    });
+
+    test("a deletion is an authenticated empty payload", () => {
+        const gone = seal(null);
+        expect(gone.deleted).toBe(true);
+        expect(openRecord(keys, gone)).toBeNull();
+    });
+
+    test("the id, the deleted flag and the time cannot be altered", () => {
+        for (const record of [seal(entry(5, 3)), seal(null)]) {
+            expect(() => openRecord(keys, { ...record, deleted: !record.deleted })).toThrow();
+            expect(() => openRecord(keys, { ...record, updatedAt: record.updatedAt + 1 })).toThrow();
+            expect(() => openRecord(keys, { ...record, recordId: "cd".repeat(32) })).toThrow();
+        }
     });
 });
 
@@ -65,11 +82,13 @@ describe("codes", () => {
         const { publicKey } = generateKeypair();
         expect(parseConnectString(` ${connectString(publicKey, "My: dashboard é")}\n`)).toEqual({ publicKey, name: "My: dashboard é" });
         const token = generateGrantToken();
-        expect(parseGrantString(grantString("id-1", token))).toEqual({ grantId: "id-1", token });
+        const fingerprint = grantKeyFingerprint(generateGrantKey());
+        expect(fingerprint).toHaveLength(22);
+        expect(parseGrantString(grantString("id-1", token, fingerprint))).toEqual({ grantId: "id-1", token, fingerprint });
         expect(hashGrantToken(token)).toMatch(/^[0-9a-f]{64}$/);
-        for (const bad of ["", "rightnow-connect:v2:a:b", "rightnow-connect:v1:AAAA:name", grantString("a", "b")]) {
+        for (const bad of ["", "rightnow-connect:v2:a:b", "rightnow-connect:v1:AAAA:name", grantString("a", "b", "c")]) {
             expect(() => parseConnectString(bad)).toThrow();
         }
-        expect(() => parseGrantString("rightnow-grant:v1:only")).toThrow("Not a grant code");
+        expect(() => parseGrantString("rightnow-grant:v1:id:token")).toThrow("Not a grant code");
     });
 });

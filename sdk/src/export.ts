@@ -1,8 +1,8 @@
 // Turns the merged records into the app's own export shapes. Pure.
-import type { GrantRecord } from "./client.js";
+import type { GrantRecord, LiveRecord } from "./client.js";
 import { buildBackupJson, buildCsv, FEELING_NAMES, yearDays, type LegendEntry, type Metric } from "./shapes.js";
 
-export type Store = Record<string, GrantRecord>;
+export type Store = Record<string, LiveRecord>;
 
 /** Merge pulled records by id; a deleted record leaves the store. */
 export function mergeRecords(store: Store, records: GrantRecord[]): void {

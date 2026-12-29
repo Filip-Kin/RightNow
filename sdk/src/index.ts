@@ -7,5 +7,5 @@ export {
 } from "./grant-crypto.js";
 export {
     RightNowClient, RightNowError, DEFAULT_BASE_URL,
-    type ClientOptions, type GrantRecord, type PullResult,
+    type ClientOptions, type GrantRecord, type LiveRecord, type DeletedRecord, type PullResult,
 } from "./client.js";

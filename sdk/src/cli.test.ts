@@ -4,8 +4,8 @@ import { mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
-    deriveGrantKeys, generateGrantKey, grantRecordId, parseConnectString, sealRecord, wrapGrantKey,
-    type RecordData, type WrappedKey,
+    deriveGrantKeys, generateGrantKey, grantKeyFingerprint, grantRecordId, grantString, parseConnectString,
+    sealRecord, wrapGrantKey, type RecordData, type SealedRecord, type WrappedKey,
 } from "./grant-crypto";
 
 const dir = mkdtempSync(join(tmpdir(), "rn-cli-"));
@@ -13,11 +13,11 @@ const gk = generateGrantKey();
 const keys = deriveGrantKeys(gk);
 let wrapped: WrappedKey;
 let revoked = false;
-const log: { recordId: string; ciphertext: string; nonce: string; deleted: boolean; updatedAt: number }[] = [];
+const log: SealedRecord[] = [];
 
 function add(data: RecordData, deleted = false) {
     const what = data.kind === "entry" ? data : data.kind === "note" ? data : { kind: "taxonomy" as const };
-    log.push({ recordId: grantRecordId(keys, what), ...sealRecord(keys, data), deleted, updatedAt: log.length });
+    log.push(sealRecord(keys, { recordId: grantRecordId(keys, what), updatedAt: log.length }, deleted ? null : data));
 }
 
 const server = Bun.serve({
@@ -51,7 +51,10 @@ test("init, connect, incremental export with deletes, revoke", async () => {
     expect(statSync(join(dir, "key.json")).mode & 0o777).toBe(0o600);
     wrapped = wrapGrantKey(gk, publicKey);
 
-    expect((await cli("connect", "rightnow-grant:v1:g1:token", "--base-url", `http://localhost:${server.port}`)).out).toBe("Connected");
+    const url = `http://localhost:${server.port}`;
+    const forged = await cli("connect", grantString("g1", "token", grantKeyFingerprint(generateGrantKey())), "--base-url", url);
+    expect(forged.err).toBe("[rightnow-client] Grant key does not match the grant code");
+    expect((await cli("connect", grantString("g1", "token", grantKeyFingerprint(gk)), "--base-url", url)).out).toBe("Connected");
 
     add({ kind: "taxonomy", activities: [{ index: 3, name: "Work", color: "#111111", icon: "work", skipFeeling: false }] });
     add(entry("2026-12-31", 9, 3));

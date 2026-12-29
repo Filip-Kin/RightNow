@@ -26,7 +26,7 @@ describe("grant records", () => {
     });
 
     test("feeling is omitted when out of scope", () => {
-        expect("feeling" in openRecord(keys, entryRecord(keys, scope(), entry())!)).toBe(false);
+        expect("feeling" in openRecord(keys, entryRecord(keys, scope(), entry())!)!).toBe(false);
         // An hour with only a feeling shows nothing to such a grant.
         expect(entryRecord(keys, scope(), entry({ activity: null }))!.deleted).toBe(true);
         expect(hasContent(scope(), entry({ activity: null }))).toBe(false);
@@ -54,12 +54,12 @@ describe("grant records", () => {
         expect(keysFor(scope(), changes)).toEqual(["e:old", "e:new", "t"]);
     });
 
-    test("deleted and cleared hours go as deleted, without values, under the same id", () => {
+    test("deleted and cleared hours go as empty deletions under the same id", () => {
         const id = entryRecord(keys, scope(), entry())!.recordId;
         for (const gone of [entry({ deleted: true }), entry({ activity: null, feeling: null })]) {
             const record = entryRecord(keys, scope({ feeling: true }), gone)!;
             expect(record).toMatchObject({ recordId: id, deleted: true });
-            expect(openRecord(keys, record)).toMatchObject({ activity: null, feeling: null });
+            expect(openRecord(keys, record)).toBeNull();
         }
     });
 

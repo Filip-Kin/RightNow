@@ -1,12 +1,15 @@
 // Consumer side: pull sealed records over REST and open them locally.
 import {
-    deriveGrantKeys, fromBase64Url, openRecord, parseGrantString, unwrapGrantKey,
-    type GrantKeys, type RecordData, type WrappedKey,
+    deriveGrantKeys, fromBase64Url, grantKeyFingerprint, openRecord, parseGrantString, unwrapGrantKey,
+    type GrantKeys, type RecordData, type SealedRecord, type WrappedKey,
 } from "./grant-crypto.js";
 
 export const DEFAULT_BASE_URL = "https://rightnow.filipkin.com";
 
-export type GrantRecord = RecordData & { recordId: string; updatedAt: number; deleted: boolean };
+/** A record as it now stands. A deletion carries no data, only the id. */
+export type LiveRecord = RecordData & { recordId: string; updatedAt: number; deleted: false };
+export type DeletedRecord = { kind: "deleted"; recordId: string; updatedAt: number; deleted: true };
+export type GrantRecord = LiveRecord | DeletedRecord;
 
 export interface PullResult {
     records: GrantRecord[];
@@ -33,19 +36,12 @@ export interface ClientOptions {
     fetch?: (url: string, init: { headers: Record<string, string> }) => Promise<Response>;
 }
 
-interface RawRecord {
-    recordId: string;
-    ciphertext: string;
-    nonce: string;
-    deleted: boolean;
-    updatedAt: number;
-}
-
 const MAX_RATE_WAITS = 3;
 
 export class RightNowClient {
     readonly grantId: string;
     private readonly token: string;
+    private readonly fingerprint: string;
     private readonly privateKey: Uint8Array;
     private readonly baseUrl: string;
     private readonly fetcher: NonNullable<ClientOptions["fetch"]>;
@@ -55,6 +51,7 @@ export class RightNowClient {
         const grant = parseGrantString(options.grant);
         this.grantId = grant.grantId;
         this.token = grant.token;
+        this.fingerprint = grant.fingerprint;
         this.privateKey = typeof options.privateKey === "string" ? fromBase64Url(options.privateKey) : options.privateKey;
         this.baseUrl = (options.baseUrl ?? DEFAULT_BASE_URL).replace(/\/+$/, "");
         this.fetcher = options.fetch ?? ((url, init) => fetch(url, init));
@@ -76,7 +73,8 @@ export class RightNowClient {
         }
     }
 
-    /** Fetches the wrapped grant key and opens it. Throws on a wrong private key. */
+    /** Fetches the wrapped grant key and opens it. Throws on a wrong private key,
+     *  or on a key that is not the one named in the grant code. */
     async connect(): Promise<void> {
         if (this.keys) return;
         const info = await this.get<{ grantId: string; wrappedKey: WrappedKey }>("/v1/grant");
@@ -85,6 +83,9 @@ export class RightNowClient {
             grantKey = unwrapGrantKey(info.wrappedKey, this.privateKey);
         } catch {
             throw new RightNowError(0, "Private key does not match this grant");
+        }
+        if (grantKeyFingerprint(grantKey) !== this.fingerprint) {
+            throw new RightNowError(0, "Grant key does not match the grant code");
         }
         this.keys = deriveGrantKeys(grantKey);
     }
@@ -96,14 +97,16 @@ export class RightNowClient {
         const query = new URLSearchParams();
         if (options.since) query.set("since", options.since);
         if (options.limit) query.set("limit", String(options.limit));
-        const page = await this.get<{ records: RawRecord[]; cursor: string; more: boolean }>(
+        const page = await this.get<{ records: SealedRecord[]; cursor: string; more: boolean }>(
             `/v1/grant/records${query.size ? `?${query}` : ""}`,
         );
         const records: GrantRecord[] = [];
         const failed: string[] = [];
         for (const r of page.records) {
             try {
-                records.push({ ...openRecord(keys, r), recordId: r.recordId, updatedAt: r.updatedAt, deleted: r.deleted });
+                const data = openRecord(keys, r);
+                const at = { recordId: r.recordId, updatedAt: r.updatedAt };
+                records.push(data ? { ...data, ...at, deleted: false } : { kind: "deleted", ...at, deleted: true });
             } catch {
                 failed.push(r.recordId);
             }

@@ -2,9 +2,9 @@
 // (no store or native imports); the crypto itself is rightnow-client/grant-crypto,
 // the same file the consumer side runs. lib/grantStore.ts drives this.
 import {
-    generateGrantKey, generateGrantToken, grantRecordId, hashGrantToken, parseConnectString,
-    sealRecord, toHex, wrapGrantKey,
-    type EntrySource, type GrantActivity, type GrantKeys, type WrappedKey,
+    generateGrantKey, generateGrantToken, grantKeyFingerprint, grantRecordId, hashGrantToken,
+    parseConnectString, sealRecord, toHex, wrapGrantKey,
+    type EntrySource, type GrantActivity, type GrantKeys, type SealedRecord, type WrappedKey,
 } from "rightnow-client/grant-crypto";
 import { compareDate } from "rightnow-client/shapes";
 
@@ -24,18 +24,13 @@ export interface OwnerData {
     createdAt: number;
 }
 
-export interface GrantRecordPush {
-    recordId: string;
-    ciphertext: string;
-    nonce: string;
-    deleted: boolean;
-    updatedAt: number;
-}
+export type GrantRecordPush = SealedRecord;
 
 export interface NewGrant {
     owner: OwnerData;
     /** Shown to the user once, inside the grant code. */
     token: string;
+    fingerprint: string; // of the grant key, also part of the grant code
     server: { consumerPubkey: string; tokenHash: string; wrappedKey: WrappedKey };
 }
 
@@ -46,6 +41,7 @@ export function newGrant(connectCode: string, scope: GrantScope, now: number): N
     return {
         owner: { gk: toHex(gk), name: consumer.name, scope, createdAt: now },
         token,
+        fingerprint: grantKeyFingerprint(gk),
         server: {
             consumerPubkey: toHex(consumer.publicKey),
             tokenHash: hashGrantToken(token),
@@ -112,29 +108,26 @@ export function hasContent(scope: GrantScope, e: EntryValue): boolean {
 // #region records (null = outside the grant's scope)
 export function entryRecord(keys: GrantKeys, scope: GrantScope, e: EntryValue): GrantRecordPush | null {
     if (!dateInScope(scope, e.date)) return null;
-    const live = hasContent(scope, e);
-    return {
-        recordId: grantRecordId(keys, { kind: "entry", date: e.date, hour: e.hour }),
-        // A deleted hour carries no values: the consumer only needs to know which.
-        ...sealRecord(keys, {
-            kind: "entry", date: e.date, hour: e.hour,
-            activity: live ? e.activity : null,
-            ...(scope.feeling ? { feeling: live ? e.feeling : null } : {}),
-            source: e.source,
-        }),
-        deleted: !live,
-        updatedAt: e.updatedAt,
-    };
+    return sealRecord(
+        keys,
+        { recordId: grantRecordId(keys, { kind: "entry", date: e.date, hour: e.hour }), updatedAt: e.updatedAt },
+        hasContent(scope, e)
+            ? {
+                kind: "entry", date: e.date, hour: e.hour, activity: e.activity,
+                ...(scope.feeling ? { feeling: e.feeling } : {}),
+                source: e.source,
+            }
+            : null,
+    );
 }
 
 export function noteRecord(keys: GrantKeys, scope: GrantScope, date: string, note: { text: string; updatedAt: number }): GrantRecordPush | null {
     if (!scope.notes || !dateInScope(scope, date)) return null;
-    return {
-        recordId: grantRecordId(keys, { kind: "note", date }),
-        ...sealRecord(keys, { kind: "note", date, text: note.text }),
-        deleted: !note.text,
-        updatedAt: note.updatedAt,
-    };
+    return sealRecord(
+        keys,
+        { recordId: grantRecordId(keys, { kind: "note", date }), updatedAt: note.updatedAt },
+        note.text ? { kind: "note", date, text: note.text } : null,
+    );
 }
 
 export function taxonomyRecord(
@@ -145,11 +138,6 @@ export function taxonomyRecord(
     const list: GrantActivity[] = activities.map((a) => ({
         index: a.index, name: a.name, color: a.color, icon: a.icon, skipFeeling: !!a.skipFeeling,
     }));
-    return {
-        recordId: grantRecordId(keys, { kind: "taxonomy" }),
-        ...sealRecord(keys, { kind: "taxonomy", activities: list }),
-        deleted: false,
-        updatedAt,
-    };
+    return sealRecord(keys, { recordId: grantRecordId(keys, { kind: "taxonomy" }), updatedAt }, { kind: "taxonomy", activities: list });
 }
 // #endregion
