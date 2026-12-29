@@ -16,6 +16,7 @@ import { useEffect, useState } from "react";
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import { Icon, IconName, VerySadIcon } from "@/components/Icon";
 import { configCellId, openJson, sealJson } from "./crypto";
+import { FEELING_NAMES } from "rightnow-client/shapes";
 
 export interface ActivityDef {
   index: number;
@@ -61,7 +62,7 @@ export const ICON_CHOICES: IconName[] = [
   "music-note", "menu-book", "shopping-cart", "self-improvement", "computer",
 ];
 
-export const feelings = ["Terrible", "Poor", "Ok", "Neutral", "Good", "Great"];
+export const feelings = FEELING_NAMES;
 
 // Red -> green ramp, one entry per feeling index. Used for charts and tints.
 export const feelingColors = [
@@ -186,6 +187,10 @@ export function nextFreeIndex(): number {
 // #region sync glue (called by entries.ts)
 export function taxonomyDirty(): boolean {
   return dirty;
+}
+
+export function taxonomyUpdatedAt(): number {
+  return config.updatedAt;
 }
 
 export interface ConfigRecord {

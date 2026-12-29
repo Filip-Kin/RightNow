@@ -15,7 +15,7 @@ mock.module("./entryDb", () => ({
   dbFlush: async (o: { entries?: unknown[] }) => { flushed.push({ entries: o.entries?.length ?? 0 }); },
   dbClearAll: async () => {},
 }));
-mock.module("./trpc", () => ({ trpc: { entries: { push: { mutate: async () => ({}) }, pull: { query: async () => ({}) } } } }));
+mock.module("./trpc", () => ({ trpc: { grants: { list: { query: async () => [] } }, entries: { push: { mutate: async () => ({}) }, pull: { query: async () => ({}) } } } }));
 mock.module("./auth", () => ({ getDEK: () => DEK, isAuthError: () => false, markSessionExpired: () => {} }));
 mock.module("./time", () => ({ useDate: () => new Date() }));
 mock.module("./config", () => ({ getConfig: () => null }));

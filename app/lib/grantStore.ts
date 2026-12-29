@@ -1,0 +1,345 @@
+// The connected apps of this account on this device: their list and keys, the
+// changes still to be sent to each, and sending them. Persisted in SQLite (a
+// backfill can flag tens of thousands of keys).
+//
+// The list is cached as the server returns it, so keys on disk stay sealed under
+// the DEK.
+import { useEffect, useState } from "react";
+import { deriveGrantKeys, fromHex, grantString, type GrantKeys } from "rightnow-client/grant-crypto";
+import { trpc } from "./trpc";
+import { getDEK } from "./auth";
+import { openJson, sealJson } from "./crypto";
+import { dbGrantBackfilled, dbGrantDirtyAdd, dbGrantDirtyRemove, dbGrantDrop, dbGrantPut, dbGrantsLoad } from "./entryDb";
+import {
+    entryKey, entryRecord, hasContent, keysFor, newGrant, noteKey, noteRecord, taxonomyRecord, TAXONOMY_KEY,
+    type Change, type EntryValue, type GrantRecordPush, type GrantScope, type OwnerData,
+} from "./grants";
+
+/** The decrypted store, registered by lib/entries (which imports this module). */
+export interface GrantSource {
+    load(): Promise<void>;
+    entry(cellId: string): EntryValue | undefined;
+    entries(): [string, EntryValue][];
+    note(date: string): { text: string; updatedAt: number } | undefined;
+    noteDates(): string[];
+    taxonomy(): { activities: Parameters<typeof taxonomyRecord>[1]; updatedAt: number };
+}
+let source: GrantSource | null = null;
+export function registerGrantSource(s: GrantSource): void {
+    source = s;
+}
+
+interface ServerRow {
+    id: string;
+    ownerBlob: { ciphertext: string; nonce: string };
+    createdAt: number;
+    lastPullAt: number | null;
+}
+
+interface Grant {
+    row: ServerRow;
+    owner: OwnerData;
+    keys: GrantKeys;
+    dirty: Set<string>;
+    backfill: boolean; // this device created it and still has to send the history
+    progress: { done: number; total: number } | null;
+    error: string | null;
+}
+
+export interface ConnectedApp {
+    id: string;
+    name: string;
+    scope: GrantScope;
+    lastPullAt: number | null;
+    waiting: boolean;
+    progress: { done: number; total: number } | null;
+    error: string | null;
+}
+
+const BATCH = 500; // the server's cap per push
+const YIELD_EVERY = 500;
+/** Longest ciphertext the server takes for a grant record (hex characters). */
+const CIPHERTEXT_MAX = 4352;
+
+let grants = new Map<string, Grant>();
+let loading: Promise<void> | null = null;
+// Bumped by resetGrants: work started for the previous account stops.
+let epoch = 0;
+
+const listeners = new Set<() => void>();
+function emit() {
+    for (const l of listeners) l();
+}
+
+const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
+const reasonOf = (e: unknown) => (e instanceof Error ? e.message : String(e));
+
+/** Calls that change the list run one at a time, so a list fetched before an
+ *  app was added can't drop it. */
+let listChain: Promise<unknown> = Promise.resolve();
+function withList<T>(work: () => Promise<T>): Promise<T> {
+    const run = listChain.then(work);
+    listChain = run.catch(() => {/* the caller gets the error */});
+    return run;
+}
+
+function openGrant(dek: Uint8Array, row: ServerRow, backfill: boolean): Grant {
+    const owner = openJson<OwnerData>(dek, row.ownerBlob);
+    return { row, owner, keys: deriveGrantKeys(fromHex(owner.gk)), dirty: new Set(), backfill, progress: null, error: null };
+}
+
+function load(): Promise<void> {
+    loading ??= (async () => {
+        const dek = getDEK();
+        if (!dek) throw new Error("Locked: no decryption key");
+        const at = epoch;
+        const stored = await dbGrantsLoad();
+        if (at !== epoch) return;
+        for (const s of stored.grants) {
+            try {
+                grants.set(s.id, openGrant(dek, JSON.parse(s.row) as ServerRow, s.backfill));
+            } catch (e) {
+                console.error(`[grants] cached app ${s.id} unreadable:`, reasonOf(e));
+            }
+        }
+        for (const d of stored.dirty) grants.get(d.grantId)?.dirty.add(d.key);
+        emit();
+    })().catch((e) => { loading = null; throw e; });
+    return loading;
+}
+
+/** Fetch the list: apps added elsewhere appear, removed ones drop their changes. */
+export function refreshGrants(): Promise<void> {
+    return withList(async () => {
+        await load();
+        const dek = getDEK();
+        if (!dek) return;
+        const at = epoch;
+        const rows: ServerRow[] = await trpc.grants.list.query();
+        if (at !== epoch) return;
+        const listed = new Set(rows.map((r) => r.id));
+        for (const id of [...grants.keys()]) {
+            if (listed.has(id)) continue;
+            grants.delete(id);
+            await dbGrantDrop(id);
+        }
+        for (const row of rows) {
+            let grant = grants.get(row.id);
+            if (grant) grant.row = row;
+            else {
+                try {
+                    grant = openGrant(dek, row, false);
+                } catch (e) {
+                    console.error(`[grants] app ${row.id} unreadable:`, reasonOf(e));
+                    continue;
+                }
+                grants.set(row.id, grant);
+            }
+            await dbGrantPut(row.id, JSON.stringify(row), grant.backfill);
+        }
+        emit();
+    });
+}
+
+/**
+ * Flag local changes for every app that may see them. Returns false when the list
+ * could not be fetched: the caller then keeps its own flags, so an app this
+ * device has not heard of yet gets the change on a later push.
+ */
+export async function flagGrantChanges(changes: Change[]): Promise<boolean> {
+    let current = true;
+    try {
+        await refreshGrants();
+    } catch (e) {
+        console.error("[grants] list failed:", reasonOf(e));
+        // A server without connected apps has none to miss.
+        current = (e as { data?: { code?: string } }).data?.code === "NOT_FOUND";
+    }
+    await load();
+    for (const [id, grant] of grants) {
+        const keys = keysFor(grant.owner.scope, changes).filter((k) => !grant.dirty.has(k));
+        if (!keys.length) continue;
+        for (const k of keys) grant.dirty.add(k);
+        // Written before the caller clears its own flags; a failure reaches it.
+        await dbGrantDirtyAdd(id, keys);
+    }
+    return current;
+}
+
+/** Apps whose history this device still has to send. */
+export async function pendingBackfills(): Promise<string[]> {
+    await load();
+    return [...grants].filter(([, g]) => g.backfill).map(([id]) => id);
+}
+
+/** Flag everything in scope. Call only once the local store holds the whole
+ *  account (right after a successful pull). */
+export async function backfillGrants(ids: string[]): Promise<void> {
+    if (!source) return;
+    for (const id of ids) {
+        const grant = grants.get(id);
+        if (!grant?.backfill) continue;
+        const at = epoch;
+        const { scope } = grant.owner;
+        const keys = [TAXONOMY_KEY];
+        let n = 0;
+        for (const [cellId, e] of source.entries()) {
+            if (hasContent(scope, e)) keys.push(...keysFor(scope, [{ kind: "entry", cellId, date: e.date }]));
+            if (++n % YIELD_EVERY === 0) await tick();
+        }
+        for (const date of source.noteDates()) {
+            if (source.note(date)?.text) keys.push(...keysFor(scope, [{ kind: "note", date }]));
+        }
+        if (at !== epoch) return;
+        await dbGrantBackfilled(id, keys, JSON.stringify(grant.row));
+        for (const k of keys) grant.dirty.add(k);
+        grant.backfill = false;
+        emit();
+    }
+}
+
+interface Built {
+    key: string;
+    record: GrantRecordPush;
+    /** False once the value changed after it was sealed: the key stays flagged. */
+    unchanged: () => boolean;
+}
+
+/** The record for one flagged key; null when there is nothing to send for it. */
+function build(grant: Grant, key: string): Built | null {
+    if (!source) return null;
+    const src = source;
+    const { scope } = grant.owner;
+    if (key === TAXONOMY_KEY) {
+        const t = src.taxonomy();
+        return { key, record: taxonomyRecord(grant.keys, t.activities, t.updatedAt), unchanged: () => src.taxonomy().updatedAt === t.updatedAt };
+    }
+    const id = key.slice(2);
+    if (key === entryKey(id)) {
+        const e = src.entry(id);
+        const record = e && entryRecord(grant.keys, scope, e);
+        return record ? { key, record, unchanged: () => src.entry(id) === e } : null;
+    }
+    if (key === noteKey(id)) {
+        const n = src.note(id);
+        const record = n && noteRecord(grant.keys, scope, id, n);
+        return record ? { key, record, unchanged: () => src.note(id) === n } : null;
+    }
+    return null;
+}
+
+async function sendGrant(id: string, grant: Grant): Promise<void> {
+    const at = epoch;
+    const keys = [...grant.dirty];
+    for (let i = 0; i < keys.length; i += BATCH) {
+        if (at !== epoch || grants.get(id) !== grant) return;
+        grant.progress = { done: i, total: keys.length };
+        emit();
+        await tick();
+        const done: string[] = [];
+        const batch: Built[] = [];
+        for (const key of keys.slice(i, i + BATCH)) {
+            const built = build(grant, key);
+            if (!built) done.push(key);
+            else if (built.record.ciphertext.length > CIPHERTEXT_MAX) console.error(`[grants] record too large to send: ${built.record.recordId}`);
+            else batch.push(built);
+        }
+        if (batch.length) {
+            const res = await trpc.grants.push.mutate({ grantId: id, records: batch.map((b) => b.record) });
+            const accepted = new Set<string | null>();
+            for (const r of res.results) {
+                if (r.accepted) accepted.add(r.recordId);
+                else console.error(`[grants] record refused: ${r.recordId}, ${"reason" in r ? r.reason : ""}`);
+            }
+            for (const b of batch) if (accepted.has(b.record.recordId) && b.unchanged()) done.push(b.key);
+        }
+        if (at !== epoch) return;
+        for (const key of done) grant.dirty.delete(key);
+        await dbGrantDirtyRemove(id, done);
+    }
+}
+
+let sendChain: Promise<void> = Promise.resolve();
+/** Send every flagged change. Never throws: a failure is logged and shown on the
+ *  app's row, and the keys stay flagged for the next run. */
+export function flushGrants(): Promise<void> {
+    sendChain = sendChain.then(async () => {
+        try {
+            await load();
+            if (![...grants.values()].some((g) => g.dirty.size)) return;
+            await source?.load();
+            for (const [id, grant] of [...grants]) {
+                if (!grant.dirty.size) continue;
+                try {
+                    await sendGrant(id, grant);
+                    grant.error = null;
+                } catch (e) {
+                    // Removed on another device: the refreshed list drops it.
+                    if ((e as { data?: { code?: string } }).data?.code === "NOT_FOUND") await refreshGrants();
+                    console.error(`[grants] send failed for ${id}:`, reasonOf(e));
+                    grant.error = reasonOf(e);
+                }
+                grant.progress = null;
+                emit();
+            }
+        } catch (e) {
+            console.error("[grants] send failed:", reasonOf(e));
+        }
+    });
+    return sendChain;
+}
+
+/** Create the grant and return the grant code (shown once). The history goes out
+ *  with the next full sync. */
+export function addApp(connectCode: string, scope: GrantScope): Promise<string> {
+    return withList(async () => {
+        await load();
+        const dek = getDEK();
+        if (!dek) throw new Error("Locked: no decryption key");
+        const made = newGrant(connectCode, scope, Date.now());
+        const ownerBlob = sealJson(dek, made.owner);
+        const { grantId } = await trpc.grants.create.mutate({ ...made.server, ownerBlob });
+        const row: ServerRow = { id: grantId, ownerBlob, createdAt: made.owner.createdAt, lastPullAt: null };
+        grants.set(grantId, openGrant(dek, row, true));
+        await dbGrantPut(grantId, JSON.stringify(row), true);
+        emit();
+        return grantString(grantId, made.token);
+    });
+}
+
+export function removeApp(id: string): Promise<void> {
+    return withList(async () => {
+        await trpc.grants.revoke.mutate({ grantId: id });
+        grants.delete(id);
+        await dbGrantDrop(id);
+        emit();
+    });
+}
+
+/** Forget the previous account (the tables are wiped with the rest of the store). */
+export function resetGrants(): void {
+    epoch++;
+    grants = new Map();
+    loading = null;
+    emit();
+}
+
+export function getApps(): ConnectedApp[] {
+    return [...grants.values()]
+        .sort((a, b) => a.row.createdAt - b.row.createdAt)
+        .map((g) => ({
+            id: g.row.id, name: g.owner.name, scope: g.owner.scope, lastPullAt: g.row.lastPullAt,
+            waiting: g.backfill, progress: g.progress, error: g.error,
+        }));
+}
+
+export function useApps(): ConnectedApp[] {
+    const [apps, setApps] = useState(getApps);
+    useEffect(() => {
+        const update = () => setApps(getApps());
+        listeners.add(update);
+        update();
+        return () => void listeners.delete(update);
+    }, []);
+    return apps;
+}

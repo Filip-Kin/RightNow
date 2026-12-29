@@ -15,12 +15,16 @@ import {
     type EntryPayload, type NotePayload,
 } from "./crypto";
 import {
-    applyPulledConfig, loadTaxonomy, markTaxonomyClean,
-    subscribeTaxonomy, taxonomyDirty, taxonomySealedRecord,
+    applyPulledConfig, getActivities, loadTaxonomy, markTaxonomyClean,
+    subscribeTaxonomy, taxonomyDirty, taxonomySealedRecord, taxonomyUpdatedAt,
 } from "./activities";
 import { dbLoadAll, dbFlush, dbClearAll, type DbEntry, type DbNote } from "./entryDb";
 import { markFilled, markFilledMany, clearFilled, trimFilled } from "./filledHours";
 import { getConfig } from "./config";
+import {
+    backfillGrants, flagGrantChanges, flushGrants, pendingBackfills, registerGrantSource, resetGrants,
+} from "./grantStore";
+import type { Change } from "./grants";
 import { CIPHERTEXT_MAX } from "./recordLimit";
 
 export interface LocalEntry {
@@ -59,6 +63,8 @@ const diskEntries = new Set<string>(); // cellIds whose row needs (re)writing
 const diskNotes = new Set<string>(); // dates whose note row needs writing/deleting
 let diskCursor = false; // cursor changed and needs writing
 let loaded = false;
+// Bumped by clearStore: a push started for the previous account stops.
+let storeEpoch = 0;
 
 const listeners = new Set<() => void>();
 function emit() {
@@ -163,6 +169,8 @@ export async function clearStore(): Promise<void> {
     diskNotes.clear();
     diskCursor = false;
     loaded = false;
+    storeEpoch++;
+    resetGrants();
     await persistChain; // an in-flight flush must not land after the wipe
     await dbClearAll();
     emit();
@@ -635,6 +643,12 @@ interface PushRecord { cellId: string; ciphertext: string; nonce: string; delete
  * run one after another, so each one covers everything flagged when it was made.
  */
 export function push(onProgress?: (sent: number, total: number) => void): Promise<void> {
+    // Connected apps get their copies after the account's own cells are safe; a
+    // long backfill there does not hold up the next cell push.
+    return pushCells(onProgress).then(flushGrants);
+}
+
+function pushCells(onProgress?: (sent: number, total: number) => void): Promise<void> {
     const run = pushChain.then(() => pushDirty(onProgress));
     pushChain = run.catch(() => {/* the caller gets the error */});
     return run;
@@ -651,28 +665,39 @@ async function pushDirty(onProgress?: (sent: number, total: number) => void): Pr
     // flight (every write replaces the object), so the new value is sent too.
     type Sealer = () => { record: PushRecord; clear: () => void };
     const sealers: Sealer[] = [];
-    for (const id of [...dirty]) {
-        if (!store[id]) continue;
+    const ids = [...dirty].filter((id) => store[id]);
+    const dates = [...noteDirty].filter((d) => notes[d]);
+    const taxonomy = taxonomyDirty();
+    // Connected apps are flagged for the same changes before any flag clears
+    // here. If their list is unknown, everything stays flagged for a later push.
+    const changes: Change[] = [
+        ...ids.map((cellId) => ({ kind: "entry" as const, cellId, date: store[cellId].date })),
+        ...dates.map((date) => ({ kind: "note" as const, date })),
+        ...(taxonomy ? [{ kind: "taxonomy" as const }] : []),
+    ];
+    const epoch = storeEpoch;
+    const flagged = !changes.length || (await flagGrantChanges(changes));
+    if (epoch !== storeEpoch) return; // signed out while the list was fetched
+    for (const id of ids) {
         sealers.push(() => {
             const e = store[id];
             const sealed = sealEntry(dek, { date: e.date, hour: e.hour, activity: e.activity, feeling: e.feeling, source: e.source });
-            const clear = () => { if (store[id] === e) { dirty.delete(id); diskEntries.add(id); } };
+            const clear = () => { if (flagged && store[id] === e) { dirty.delete(id); diskEntries.add(id); } };
             return { record: { cellId: id, ciphertext: sealed.ciphertext, nonce: sealed.nonce, deleted: e.deleted, updatedAt: e.updatedAt }, clear };
         });
     }
-    for (const d of [...noteDirty]) {
-        if (!notes[d]) continue;
+    for (const d of dates) {
         sealers.push(() => {
             const n = notes[d];
             const sealed = sealNote(dek, { date: d, note: n.text });
-            const clear = () => { if (notes[d] === n) { noteDirty.delete(d); diskNotes.add(d); } };
+            const clear = () => { if (flagged && notes[d] === n) { noteDirty.delete(d); diskNotes.add(d); } };
             return { record: { cellId: noteCellId(dek, d), ciphertext: sealed.ciphertext, nonce: sealed.nonce, deleted: !n.text, updatedAt: n.updatedAt }, clear };
         });
     }
-    if (taxonomyDirty()) {
+    if (taxonomy) {
         sealers.push(() => {
             const record = taxonomySealedRecord(dek);
-            return { record, clear: () => markTaxonomyClean(record.updatedAt) };
+            return { record, clear: () => { if (flagged) markTaxonomyClean(record.updatedAt); } };
         });
     }
     const total = sealers.length;
@@ -787,7 +812,10 @@ async function runSync(onProgress?: (done: number, total: number, phase?: "push"
     await loadStore();
     // eslint-disable-next-line no-console
     if (__DEV__) console.warn(`[sync] start cursor=${cursor} storeSize=${Object.keys(store).length} dirty=${dirty.size}`);
-    await push((sent, ptotal) => report(sent, ptotal, "push"));
+    await pushCells((sent, ptotal) => report(sent, ptotal, "push"));
+    // Read before the pull: an app added while it runs waits for the next sync,
+    // whose pull is sure to include everything logged before it was added.
+    const backfills = await pendingBackfills();
 
     const cfgId = configCellId(dek);
     // Pull is paginated: loop until the server says there's nothing left. `total`
@@ -869,6 +897,9 @@ async function runSync(onProgress?: (done: number, total: number, phase?: "push"
     // it to release the app UI.
     const cfg = getConfig();
     if (cfg) cfg.initialSyncDone = true;
+    // Connected apps: the store is whole now, so a new app's history can go out.
+    // Not awaited: sync status is about this account's own data.
+    void backfillGrants(backfills).then(flushGrants).catch((e) => console.error("[grants] backfill failed:", e));
     } catch (e) {
         // Surface the failure via status AND log the real cause (the status alone
         // hides why a sync failed).
@@ -881,6 +912,21 @@ async function runSync(onProgress?: (done: number, total: number, phase?: "push"
         setSyncProgress(null); // back to idle whether we finished or failed
     }
 }
+
+/** A sync that started after this call (not one already under way). */
+export async function syncFresh(): Promise<void> {
+    await syncInFlight;
+    await sync();
+}
+
+registerGrantSource({
+    load: loadStore,
+    entry: (id) => store[id],
+    entries: () => Object.entries(store),
+    note: (date) => notes[date],
+    noteDates: () => Object.keys(notes),
+    taxonomy: () => ({ activities: getActivities(), updatedAt: taxonomyUpdatedAt() }),
+});
 
 /** Full two-way reconcile for the manual "Sync now": push EVERY local cell/note (not
  *  just the flagged ones) so
@@ -898,5 +944,7 @@ export async function fullResync(onProgress?: (done: number, total: number, phas
     cursorId = "";
     diskCursor = true;
     await persist();
+    // The activity list is not re-flagged above; connected apps get it again too.
+    await flagGrantChanges([{ kind: "taxonomy" }]).catch((e) => console.error("[grants] flag failed:", e));
     await sync(onProgress);
 }

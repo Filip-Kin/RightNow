@@ -54,6 +54,7 @@ mock.module("./trpc", () => ({
   setAuthToken: () => {},
   trpc: {
     auth: { signInWithCode: { mutate: async () => ({ token: "t", ...account }) } },
+    grants: { list: { query: async () => [] } },
     entries: {
       push: {
         mutate: async ({ records }: { records: Sent[] }) => {

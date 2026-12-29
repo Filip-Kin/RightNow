@@ -4,44 +4,10 @@
 //            activity/feeling color) plus a legend, so it looks like the sheet.
 // Pure (no React Native / web imports) so it's unit-testable; the actual file
 // download/share lives in lib/share.ts.
+import { HOUR_LABELS as HOURS, type LegendEntry, type YearGridDay } from "rightnow-client/shapes";
 
-export interface YearGridDay {
-  mD: string; // "M/D"
-  weekday: string; // "Sun".."Sat"
-  values: (number | null)[]; // 24, the metric index per hour (null = blank)
-  note?: string;
-}
-
-export interface LegendEntry {
-  index: number;
-  name: string;
-  color: string;
-}
-
-const HOURS = Array.from({ length: 24 }, (_, h) => `${h}:00`);
-
-function csvField(v: string): string {
-  return /[",\n]/.test(v) ? `"${v.replace(/"/g, '""')}"` : v;
-}
-
-/** WAYDRN-format CSV. The legend rides the #/Name columns of the first rows. */
-export function buildCsv(days: YearGridDay[], legend: LegendEntry[], includeNotes: boolean): string {
-  const header = ["DATE", "DAY", ...HOURS, "Notes", "#", "Name"];
-  const lines = [header.join(",")];
-  days.forEach((d, i) => {
-    const leg = legend[i];
-    const fields = [
-      d.mD,
-      d.weekday,
-      ...d.values.map((v) => (v == null ? "" : String(v))),
-      includeNotes && d.note ? csvField(d.note) : "",
-      leg ? String(leg.index) : "",
-      leg ? csvField(leg.name) : "",
-    ];
-    lines.push(fields.join(","));
-  });
-  return lines.join("\n");
-}
+// The CSV grid lives in the SDK, whose CLI writes the same file.
+export { buildCsv, type LegendEntry, type YearGridDay } from "rightnow-client/shapes";
 
 function textOn(hex: string): string {
   const h = hex.replace(/^#/, "");

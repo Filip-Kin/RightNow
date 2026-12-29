@@ -8,9 +8,9 @@
 // setActivities / importEntries / importNotes).
 import type { LocalEntry } from "./entries";
 import type { ActivityDef } from "./activities";
+import { BACKUP_SCHEMA, BACKUP_VERSION, buildBackupJson } from "rightnow-client/shapes";
 
-export const BACKUP_SCHEMA = "rightnow-backup";
-export const BACKUP_VERSION = 1;
+export { BACKUP_SCHEMA, BACKUP_VERSION };
 
 export interface BackupEntry {
   date: string; // "YYYY-M-D"
@@ -34,39 +34,17 @@ export interface BackupFile {
   notes: BackupNote[];
 }
 
-/** Chronological compare for "YYYY-M-D" date strings (numeric per field, since the
- *  parts aren't zero-padded so a lexical sort would misorder e.g. "2023-1-2"
- *  vs "2023-10-1"). */
-function compareDate(a: string, b: string): number {
-  const [ay, am, ad] = a.split("-").map(Number);
-  const [by, bm, bd] = b.split("-").map(Number);
-  return ay - by || am - bm || ad - bd;
-}
-
 /** Build the backup document from the decrypted store's contents. Entries and notes
  *  are emitted in chronological order (the in-memory store iterates in pull/insert
- *  order, which looks random in the file), so a downloaded backup reads top-to-bottom. */
+ *  order, which looks random in the file). The shape lives in the SDK, whose CLI
+ *  writes the same file. */
 export function serializeBackup(
   activities: ActivityDef[],
   entries: LocalEntry[],
   notes: Record<string, string>,
   exportedAt: string,
 ): string {
-  const file: BackupFile = {
-    schema: BACKUP_SCHEMA,
-    version: BACKUP_VERSION,
-    exportedAt,
-    activities,
-    entries: [...entries]
-      .sort((a, b) => compareDate(a.date, b.date) || a.hour - b.hour)
-      .map((e) => ({
-        date: e.date, hour: e.hour, activity: e.activity, feeling: e.feeling, source: e.source,
-      })),
-    notes: Object.entries(notes)
-      .sort(([a], [b]) => compareDate(a, b))
-      .map(([date, note]) => ({ date, note })),
-  };
-  return JSON.stringify(file, null, 2);
+  return buildBackupJson(activities, entries, notes, exportedAt);
 }
 
 export interface ParsedBackup {

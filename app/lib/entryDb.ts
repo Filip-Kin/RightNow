@@ -53,6 +53,16 @@ function getDb(): Promise<SQLite.SQLiteDatabase> {
           key TEXT PRIMARY KEY NOT NULL,
           value TEXT NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS grants (
+          id TEXT PRIMARY KEY NOT NULL,
+          row TEXT NOT NULL,
+          backfill INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE TABLE IF NOT EXISTS grant_dirty (
+          grant_id TEXT NOT NULL,
+          key TEXT NOT NULL,
+          PRIMARY KEY (grant_id, key)
+        );
       `);
       // Databases created before the dirty column: every existing row is flagged,
       // so it is pushed once (the server is last-write-wins, a re-push is harmless).
@@ -96,6 +106,15 @@ export async function dbLoadAll(): Promise<{ entries: DbEntry[]; notes: DbNote[]
 // INSERTs (a native round-trip each) into ~15 statements - the bulk-download speedup.
 const FLUSH_CHUNK = 100;
 
+// Writes share one connection, and a statement run while another writer's
+// transaction is open would join it, so writers take turns.
+let writes: Promise<unknown> = Promise.resolve();
+function exclusive<T>(work: () => Promise<T>): Promise<T> {
+  const run = writes.then(work);
+  writes = run.catch(() => {/* the caller gets the error */});
+  return run;
+}
+
 /** Flush a batch of changes in one transaction. */
 export async function dbFlush(opts: {
   entries?: DbEntry[];
@@ -105,7 +124,7 @@ export async function dbFlush(opts: {
   cursorId?: string | null;
 }): Promise<void> {
   const db = await getDb();
-  await db.withTransactionAsync(async () => {
+  await exclusive(() => db.withTransactionAsync(async () => {
     const entries = opts.entries ?? [];
     for (let i = 0; i < entries.length; i += FLUSH_CHUNK) {
       const slice = entries.slice(i, i + FLUSH_CHUNK);
@@ -146,11 +165,76 @@ export async function dbFlush(opts: {
         [opts.cursorId],
       );
     }
-  });
+  }));
 }
 
 /** Wipe everything (logout / account switch). */
 export async function dbClearAll(): Promise<void> {
   const db = await getDb();
-  await db.execAsync("DELETE FROM entries; DELETE FROM notes; DELETE FROM meta;");
+  await exclusive(() => db.execAsync("DELETE FROM entries; DELETE FROM notes; DELETE FROM meta; DELETE FROM grants; DELETE FROM grant_dirty;"));
 }
+
+// #region connected apps (see lib/grantStore)
+export async function dbGrantsLoad(): Promise<{ grants: { id: string; row: string; backfill: boolean }[]; dirty: { grantId: string; key: string }[] }> {
+  const db = await getDb();
+  const grants = await db.getAllAsync<{ id: string; row: string; backfill: number }>("SELECT id, row, backfill FROM grants");
+  const dirty = await db.getAllAsync<{ grant_id: string; key: string }>("SELECT grant_id, key FROM grant_dirty");
+  return {
+    grants: grants.map((g) => ({ id: g.id, row: g.row, backfill: !!g.backfill })),
+    dirty: dirty.map((d) => ({ grantId: d.grant_id, key: d.key })),
+  };
+}
+
+const PUT_GRANT = `INSERT INTO grants (id, row, backfill) VALUES (?, ?, ?)
+  ON CONFLICT(id) DO UPDATE SET row=excluded.row, backfill=excluded.backfill`;
+
+export async function dbGrantPut(id: string, row: string, backfill: boolean): Promise<void> {
+  const db = await getDb();
+  await exclusive(() => db.runAsync(PUT_GRANT, [id, row, backfill ? 1 : 0]));
+}
+
+export async function dbGrantDrop(id: string): Promise<void> {
+  const db = await getDb();
+  await exclusive(() => db.withTransactionAsync(async () => {
+    await db.runAsync("DELETE FROM grant_dirty WHERE grant_id = ?", [id]);
+    await db.runAsync("DELETE FROM grants WHERE id = ?", [id]);
+  }));
+}
+
+async function insertKeys(db: SQLite.SQLiteDatabase, id: string, keys: string[]): Promise<void> {
+  for (let i = 0; i < keys.length; i += FLUSH_CHUNK) {
+    const slice = keys.slice(i, i + FLUSH_CHUNK);
+    await db.runAsync(
+      `INSERT OR IGNORE INTO grant_dirty (grant_id, key) VALUES ${slice.map(() => "(?, ?)").join(", ")}`,
+      slice.flatMap((k) => [id, k]),
+    );
+  }
+}
+
+export async function dbGrantDirtyAdd(id: string, keys: string[]): Promise<void> {
+  if (!keys.length) return;
+  const db = await getDb();
+  await exclusive(() => db.withTransactionAsync(() => insertKeys(db, id, keys)));
+}
+
+/** Flag the history and drop the backfill mark in one step, so a process that
+ *  ends in between still knows what is left. */
+export async function dbGrantBackfilled(id: string, keys: string[], row: string): Promise<void> {
+  const db = await getDb();
+  await exclusive(() => db.withTransactionAsync(async () => {
+    await insertKeys(db, id, keys);
+    await db.runAsync(PUT_GRANT, [id, row, 0]);
+  }));
+}
+
+export async function dbGrantDirtyRemove(id: string, keys: string[]): Promise<void> {
+  if (!keys.length) return;
+  const db = await getDb();
+  await exclusive(() => db.withTransactionAsync(async () => {
+    for (let i = 0; i < keys.length; i += FLUSH_CHUNK) {
+      const slice = keys.slice(i, i + FLUSH_CHUNK);
+      await db.runAsync(`DELETE FROM grant_dirty WHERE grant_id = ? AND key IN (${slice.map(() => "?").join(", ")})`, [id, ...slice]);
+    }
+  }));
+}
+// #endregion
