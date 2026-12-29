@@ -4,13 +4,18 @@
  * API. Uses node:crypto here; the app will use libsodium, but the wire contract
  * is identical: the server only ever sees opaque base64/hex strings.
  *
- * Run against a live server:  API_URL=http://localhost:3939 bun run scripts/e2e.ts
+ * Run against a live server:  API_URL=http://localhost:3939/api bun run scripts/e2e.ts
+ * With DB_HOST etc. set to that server's local database, the connected-apps part
+ * also reads the tables and checks that they hold no plaintext.
  */
 import { createTRPCClient, httpBatchLink } from '@trpc/client';
 import {
     randomBytes, createHash, createHmac, hkdfSync,
     createCipheriv, createDecipheriv, scryptSync,
 } from 'node:crypto';
+import { Pool } from 'pg';
+import { RightNowClient, RightNowError } from '../../sdk/src/client';
+import * as grantCrypto from '../../sdk/src/grant-crypto';
 import type { AppRouter } from '../src/index';
 
 const API_URL = process.env.API_URL ?? 'http://localhost:3939';
@@ -200,8 +205,105 @@ async function main() {
     const noToken = await client().entries.pull.query({}).then(() => false).catch(() => true);
     check('entries.pull rejected without token', noToken);
 
+    await connectedApps(reg.token);
+
     console.log(`\n${pass} passed, ${fail} failed`);
     process.exit(fail === 0 ? 0 : 1);
 }
+
+// #region connected apps: the app side seals, an external consumer pulls over REST
+async function connectedApps(session: string) {
+    console.log('connected app');
+    const api = client(session);
+    const consumer = grantCrypto.generateKeypair();
+    const name = 'Secret Dashboard Name';
+    const connect = grantCrypto.parseConnectString(grantCrypto.connectString(consumer.publicKey, name));
+
+    const gk = grantCrypto.generateGrantKey();
+    const token = grantCrypto.generateGrantToken();
+    const keys = grantCrypto.deriveGrantKeys(gk);
+    const dek = randomBytes(32);
+    const { grantId } = await api.grants.create.mutate({
+        consumerPubkey: grantCrypto.toHex(connect.publicKey),
+        tokenHash: grantCrypto.hashGrantToken(token),
+        wrappedKey: grantCrypto.wrapGrantKey(gk, connect.publicKey),
+        ownerBlob: (() => {
+            const nonce = randomBytes(24);
+            // Opaque to the server; any AEAD output will do here.
+            const sealed = aeadSeal(dek, Buffer.from(JSON.stringify({ name: connect.name })));
+            return { ciphertext: dec(sealed.ciphertext).toString('hex'), nonce: nonce.toString('hex') };
+        })(),
+    });
+    const grant = grantCrypto.grantString(grantId, token);
+
+    const note = 'private note text';
+    const entry = (hour: number, t: number, activity: number | null = 3) => ({
+        recordId: grantCrypto.grantRecordId(keys, { kind: 'entry', date: '2026-5-28', hour }),
+        ...grantCrypto.sealRecord(keys, { kind: 'entry', date: '2026-5-28', hour, activity, feeling: 4, source: 'manual' }),
+        deleted: activity === null, updatedAt: t,
+    });
+    const t0 = 1_700_000_000_000;
+    const pushed = await api.grants.push.mutate({
+        grantId,
+        records: [
+            ...Array.from({ length: 24 }, (_, h) => entry(h, t0)),
+            {
+                recordId: grantCrypto.grantRecordId(keys, { kind: 'note', date: '2026-5-28' }),
+                ...grantCrypto.sealRecord(keys, { kind: 'note', date: '2026-5-28', text: note }),
+                deleted: false, updatedAt: t0,
+            },
+        ],
+    });
+    check('25 sealed records accepted', pushed.results.every((r) => r.accepted) && pushed.results.length === 25);
+
+    const origin = new URL(API_URL).origin;
+    const sdk = new RightNowClient({ baseUrl: origin, grant, privateKey: consumer.privateKey });
+    const first = await sdk.pull({ limit: 10 });
+    check('first page: 10 records, more', first.records.length === 10 && first.more && !first.failed.length);
+    const rest = await sdk.pullAll({ since: first.cursor });
+    check('cursor paging returns the other 15', rest.records.length === 15);
+    const all = [...first.records, ...rest.records];
+    check('no record twice', new Set(all.map((r) => r.recordId)).size === 25);
+    check('consumer unwraps and decrypts',
+        all.filter((r) => r.kind === 'entry').length === 24
+        && all.some((r) => r.kind === 'note' && r.text === note)
+        && all.some((r) => r.kind === 'entry' && r.date === '2026-5-28' && r.hour === 9 && r.activity === 3 && r.feeling === 4));
+    check('nothing new after the last cursor', (await sdk.pull({ since: rest.cursor })).records.length === 0);
+
+    await api.grants.push.mutate({ grantId, records: [entry(9, t0 + 1, null)] });
+    const delta = await sdk.pull({ since: rest.cursor });
+    check('a cleared hour arrives as deleted', delta.records.length === 1 && delta.records[0].deleted);
+
+    const wrongKey = new RightNowClient({ baseUrl: origin, grant, privateKey: grantCrypto.generateKeypair().privateKey });
+    check('wrong private key fails', await wrongKey.pull().then(() => false).catch(() => true));
+    const listed = await api.grants.list.query();
+    check('list shows the last read', listed.length === 1 && !!listed[0].lastPullAt);
+
+    const tables = async () => {
+        const pool = new Pool({
+            user: process.env.DB_USER, password: process.env.DB_PASSWORD, host: process.env.DB_HOST,
+            port: Number(process.env.DB_PORT), database: process.env.DB_NAME,
+        });
+        const grants = (await pool.query('select * from grants where id = $1', [grantId])).rows;
+        const records = (await pool.query('select * from grant_records where grant_id = $1', [grantId])).rows;
+        await pool.end();
+        return { grants, records };
+    };
+    if (process.env.DB_HOST) {
+        const rows = await tables();
+        const dump = JSON.stringify(rows);
+        const plain = ['2026-5-28', '2026-05-28', '"hour"', '"date"', name, note, 'manual', 'feeling', token, grantCrypto.toHex(gk)];
+        const inHex = plain.map((p) => Buffer.from(p).toString('hex'));
+        check('tables hold the 25 records', rows.grants.length === 1 && rows.records.length === 25);
+        check('no plaintext date, hour, name, note, token or key in either table',
+            [...plain, ...inHex].every((p) => !dump.includes(p)));
+    } else console.log('  - table inspection skipped (no DB_HOST)');
+
+    await api.grants.revoke.mutate({ grantId });
+    const after = await sdk.pull().then(() => 0).catch((e: unknown) => (e instanceof RightNowError ? e.status : -1));
+    check('revoked token gets 401', after === 401);
+    if (process.env.DB_HOST) check('revoke deleted the records', (await tables()).records.length === 0);
+}
+// #endregion
 
 main().catch((e) => { console.error(e); process.exit(1); });

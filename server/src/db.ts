@@ -4,8 +4,9 @@ import { usersTable } from './schema/users';
 import { tokensTable } from './schema/tokens';
 import { userKeysTable } from './schema/user-keys';
 import { entriesTable } from './schema/entries';
+import { grantsTable, grantRecordsTable } from './schema/grants';
 
-const schema = { usersTable, tokensTable, userKeysTable, entriesTable };
+const schema = { usersTable, tokensTable, userKeysTable, entriesTable, grantsTable, grantRecordsTable };
 
 const pool = new Pool({
     user: process.env.DB_USER,

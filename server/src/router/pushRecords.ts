@@ -16,13 +16,19 @@ const text = (max: number) => z.string().max(max).refine((s) => !s.includes('\0'
 // One opaque encrypted cell. cellId is an HMAC the server can match on but not
 // interpret; ciphertext/nonce are AEAD output. updatedAt is the client's logical
 // clock (epoch ms) used for last-write-wins.
-const recordSchema = z.object({
+const schemaFor = (ciphertextMax: number) => z.object({
     cellId: text(128).min(1),
-    ciphertext: text(4096),
+    ciphertext: text(ciphertextMax),
     nonce: text(512),
     deleted: z.boolean().default(false),
     updatedAt: z.number().int().nonnegative().max(MAX_UPDATED_AT),
 });
+
+export const CIPHERTEXT_MAX = 4096;
+// A connected app's copy of a note or of the activity list carries a "k" field on
+// top of the synced form, which can spill into one more 128-byte pad block.
+export const GRANT_CIPHERTEXT_MAX = CIPHERTEXT_MAX + 256;
+const recordSchema = schemaFor(CIPHERTEXT_MAX);
 
 export type PushRecordInput = z.input<typeof recordSchema>;
 export type PushRecordRow = z.output<typeof recordSchema>;
@@ -45,14 +51,15 @@ export interface Refusal {
 const length = (v: unknown) => (typeof v === 'string' ? v.length : null);
 
 /** Splits a batch into the rows to store and one result per record, in order. */
-export function checkRecords(records: unknown[]): { rows: PushRecordRow[]; results: PushResult[]; refusals: Refusal[] } {
+export function checkRecords(records: unknown[], ciphertextMax = CIPHERTEXT_MAX): { rows: PushRecordRow[]; results: PushResult[]; refusals: Refusal[] } {
+    const schema = ciphertextMax === CIPHERTEXT_MAX ? recordSchema : schemaFor(ciphertextMax);
     // One row per cell (the newest): Postgres rejects an upsert that touches a row twice.
     const rows = new Map<string, PushRecordRow>();
     const results: PushResult[] = [];
     const refusals: Refusal[] = [];
 
     for (const record of records) {
-        const parsed = recordSchema.safeParse(record);
+        const parsed = schema.safeParse(record);
         if (parsed.success) {
             const r = parsed.data;
             const same = rows.get(r.cellId);

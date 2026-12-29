@@ -3,6 +3,9 @@ import { authRouter } from './router/auth';
 import { entriesRouter } from './router/entries';
 import { MAX_BODY_BYTES } from './router/pushRecords';
 import { linkRouter } from './router/link';
+import { grantsRouter } from './router/grants';
+import { handleGrantsApi } from './grantsApi';
+import { rateLimited } from './rateLimit';
 import { createContext, router } from './trpc';
 import { PRIVACY_HTML } from './privacy';
 import { DELETE_ACCOUNT_HTML } from './deletePage';
@@ -11,6 +14,7 @@ const appRouter = router({
     auth: authRouter,
     entries: entriesRouter,
     link: linkRouter,
+    grants: grantsRouter,
 });
 export type AppRouter = typeof appRouter;
 
@@ -34,20 +38,10 @@ function corsHeaders(origin: string | null): Record<string, string> {
     };
 }
 
-// Coarse in-memory per-IP rate limiter for the credential endpoints, to blunt
-// brute-forcing recovery codes / passwords and account-creation floods. Generous
-// for humans, brutal for scripts. Normal data sync (entries.*) and the link poll
-// are not limited here. Single-instance, resets on restart - fine for this scale.
+// The credential endpoints are rate limited per IP, to blunt brute-forcing
+// recovery codes / passwords and account-creation floods. Generous for humans,
+// brutal for scripts. Normal data sync (entries.*) and the link poll are not.
 const AUTH_RE = /auth\.(login|signInWithCode|register|addBackup)/;
-const rl = new Map<string, { count: number; resetAt: number }>();
-function rateLimited(ip: string, limit: number, windowMs: number): boolean {
-    const now = Date.now();
-    const e = rl.get(ip);
-    if (!e || e.resetAt <= now) { rl.set(ip, { count: 1, resetAt: now + windowMs }); return false; }
-    if (e.count >= limit) return true;
-    e.count++;
-    return false;
-}
 function clientIp(req: Request): string {
     return req.headers.get('x-forwarded-for')?.split(',')[0]?.trim() || 'unknown';
 }
@@ -95,6 +89,11 @@ Bun.serve({
         if (url.pathname === '/delete-account' || url.pathname === '/delete-account.html'
             || url.pathname === '/delete-data' || url.pathname === '/delete-data.html') {
             return new Response(DELETE_ACCOUNT_HTML, { headers: { 'Content-Type': 'text/html; charset=utf-8' } });
+        }
+
+        // Read-only REST for connected apps (Bearer grant token).
+        if (url.pathname === '/v1' || url.pathname.startsWith('/v1/')) {
+            return handleGrantsApi(req);
         }
 
         // tRPC API under /api (both the web app and the native app call this).

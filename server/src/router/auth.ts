@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { eq } from 'drizzle-orm';
+import { eq, inArray } from 'drizzle-orm';
 import { randomBytes, createHash } from 'node:crypto';
 import { TRPCError } from '@trpc/server';
 import { db } from '../db';
@@ -7,6 +7,7 @@ import { usersTable } from '../schema/users';
 import { userKeysTable } from '../schema/user-keys';
 import { tokensTable } from '../schema/tokens';
 import { entriesTable } from '../schema/entries';
+import { grantsTable, grantRecordsTable } from '../schema/grants';
 import { protectedProcedure, publicProcedure, router, hashToken, SESSION_TTL_MS } from '../trpc';
 
 export async function mintToken(userId: string, kind: 'session', ip: string) {
@@ -166,11 +167,14 @@ export const authRouter = router({
     }),
 
     // Permanently delete the account and ALL its server-side data. Irreversible. The
-    // client wipes its local store separately. Children (entries/tokens/keys) are
+    // client wipes its local store separately. Children (grants/entries/tokens/keys) are
     // deleted before the user row to satisfy the foreign keys, all in one transaction.
     deleteAccount: protectedProcedure.mutation(async ({ ctx }) => {
         const uid = ctx.session.userId;
         await db.transaction(async (tx) => {
+            await tx.delete(grantRecordsTable).where(inArray(grantRecordsTable.grant_id,
+                tx.select({ id: grantsTable.id }).from(grantsTable).where(eq(grantsTable.user_id, uid))));
+            await tx.delete(grantsTable).where(eq(grantsTable.user_id, uid));
             await tx.delete(entriesTable).where(eq(entriesTable.user_id, uid));
             await tx.delete(tokensTable).where(eq(tokensTable.user_id, uid));
             await tx.delete(userKeysTable).where(eq(userKeysTable.user_id, uid));
