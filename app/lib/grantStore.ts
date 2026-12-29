@@ -190,7 +190,8 @@ export async function backfillGrants(ids: string[]): Promise<void> {
         for (const date of source.noteDates()) {
             if (source.note(date)?.text) keys.push(...keysFor(scope, [{ kind: "note", date }]));
         }
-        if (at !== epoch) return;
+        // Signed out, or the app was removed, while the keys were gathered.
+        if (at !== epoch || grants.get(id) !== grant) continue;
         await dbGrantBackfilled(id, keys, JSON.stringify(grant.row));
         for (const k of keys) grant.dirty.add(k);
         grant.backfill = false;
@@ -265,6 +266,7 @@ let sendChain: Promise<void> = Promise.resolve();
 export function flushGrants(): Promise<void> {
     sendChain = sendChain.then(async () => {
         try {
+            if (!getDEK()) return;
             await load();
             if (![...grants.values()].some((g) => g.dirty.size)) return;
             await source?.load();
