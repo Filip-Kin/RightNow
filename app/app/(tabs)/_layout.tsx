@@ -51,6 +51,7 @@ export default function TabLayout() {
       <Tabs.Screen name="account" options={{ href: null, headerShown: true, title: "Backup login" }} />
       <Tabs.Screen name="activities" options={{ href: null, headerShown: true, title: "Activities" }} />
       <Tabs.Screen name="import" options={{ href: null, headerShown: true, title: "Import data" }} />
+      <Tabs.Screen name="connected-apps" options={{ href: null, headerShown: true, title: "Connected apps" }} />
       <Tabs.Screen name="backup" options={{ href: null, headerShown: true, title: "Backup & restore" }} />
     </Tabs>
   );

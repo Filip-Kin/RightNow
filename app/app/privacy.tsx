@@ -9,7 +9,7 @@ import { ScreenContainer } from "@/components/ScreenContainer";
 import { Icon } from "@/components/Icon";
 import { useTheme, useThemedStyles, type Colors } from "@/lib/theme";
 
-const UPDATED = "June 1, 2026";
+const UPDATED = "December 29, 2026";
 const CONTACT = "me@filipkin.com";
 
 const SECTIONS: { heading: string; body: string }[] = [
@@ -27,6 +27,11 @@ const SECTIONS: { heading: string; body: string }[] = [
     heading: "Your entries, notes, and activities",
     body:
       "These are encrypted on your device (XChaCha20-Poly1305) before syncing. The server receives only ciphertext and an HMAC-based cell identifier it cannot interpret - it never learns the date, hour, activity, mood, or text of anything you log. This data is used solely to sync your information across your own devices.",
+  },
+  {
+    heading: "Connected apps",
+    body:
+      "You can connect another app to read a copy of your data. It receives only the fields you choose, from the start date you choose, encrypted on your device to that app's key. Our server stores and passes on that copy and cannot read it. The app you connect can. Removing it deletes its copy from our server; data it has already read stays with it.",
   },
   {
     heading: "Health Connect (sleep)",

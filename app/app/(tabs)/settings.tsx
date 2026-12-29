@@ -1,6 +1,6 @@
-import React, { useEffect, useState } from "react";
+import React, { useCallback, useEffect, useState } from "react";
 import { Text, StyleSheet, Button, ScrollView, View, TouchableOpacity, Switch, ActivityIndicator, Alert, Modal } from "react-native";
-import { useRouter } from "expo-router";
+import { useFocusEffect, useRouter } from "expo-router";
 import { useConfig, type ThemePref } from "@/lib/config";
 import { SafeAreaView } from "react-native-safe-area-context";
 import { Icon } from "@/components/Icon";
@@ -10,6 +10,7 @@ import { applyReminderMode } from "@/lib/reminderMode";
 import { logout, useAuth } from "@/lib/auth";
 import { fullResync, useSyncStatus, type SyncStatus } from "@/lib/entries";
 import { SyncBar } from "@/components/SyncBar";
+import { refreshGrants, useApps } from "@/lib/grantStore";
 import { isHealthAvailable, openHealthSettings } from "@/lib/health";
 import { exportYearPdf, exportYearCsv } from "@/lib/exportYear";
 import { syncHealthSleep } from "@/lib/healthSync";
@@ -48,6 +49,10 @@ export default function Settings() {
   const syncState = useSyncStatus();
   const { transit } = useTzStatus();
   const router = useRouter();
+  const connectedApps = useApps().length;
+  useFocusEffect(useCallback(() => {
+    refreshGrants().catch((e) => console.error("[grants] list failed:", e instanceof Error ? e.message : e));
+  }, []));
 
   const [hcAvailable, setHcAvailable] = useState<boolean | null>(null);
   const [sleepBusy, setSleepBusy] = useState(false);
@@ -246,6 +251,13 @@ export default function Settings() {
       <TouchableOpacity style={styles.navItem} onPress={() => router.push("/backup")}>
         <Icon name="backup" style={{ color: c.textBody }} />
         <Text style={styles.navText}>Backup &amp; restore (all data)</Text>
+        <Icon name="chevron-right" style={{ color: c.textFaint }} />
+      </TouchableOpacity>
+
+      <TouchableOpacity style={styles.navItem} onPress={() => router.push("/connected-apps")}>
+        <Icon name="hub" style={{ color: c.textBody }} />
+        <Text style={styles.navText}>Connected apps</Text>
+        <Text style={styles.navStatus}>{connectedApps}</Text>
         <Icon name="chevron-right" style={{ color: c.textFaint }} />
       </TouchableOpacity>
 

@@ -2,7 +2,7 @@
 // the Play Console, so it must render readable text without executing the SPA (a
 // crawler hitting the bare URL otherwise gets the app shell). The in-app screen
 // (app/app/privacy.tsx) mirrors this text for in-app viewing - keep the two in sync.
-const UPDATED = "June 1, 2026";
+const UPDATED = "December 29, 2026";
 const CONTACT = "me@filipkin.com";
 
 const SECTIONS: [string, string][] = [
@@ -12,6 +12,8 @@ const SECTIONS: [string, string][] = [
         "When you create an account you receive a recovery code generated on your device. You may optionally add an email and password as a backup way to sign in. We never receive your password or recovery code - the app sends only a non-reversible token derived from them, and your encryption key is stored wrapped by a key that only you hold. If you add an email, we store it so you can sign in with it."],
     ["Your entries, notes, and activities",
         "These are encrypted on your device (XChaCha20-Poly1305) before syncing. The server receives only ciphertext and an HMAC-based cell identifier it cannot interpret - it never learns the date, hour, activity, mood, or text of anything you log. This data is used solely to sync your information across your own devices."],
+    ["Connected apps",
+        "You can connect another app to read a copy of your data. It receives only the fields you choose, from the start date you choose, encrypted on your device to that app's key. Our server stores and passes on that copy and cannot read it. The app you connect can. Removing it deletes its copy from our server; data it has already read stays with it."],
     ["Health Connect (sleep)",
         "If you enable Sleep auto-fill on Android, the app reads your sleep sessions from Health Connect on your device to mark your sleeping hours. That sleep information is used only on your device to create sleep entries, which are end-to-end encrypted like everything else before any sync. We do not transmit your Health Connect data in readable form, do not share it with anyone, and never use it for advertising. You can revoke this access at any time in Health Connect or Android settings. Our use of Health Connect complies with the Health Connect Permissions policy and Google Play's User Data and Limited Use requirements."],
     ["Technical data",
