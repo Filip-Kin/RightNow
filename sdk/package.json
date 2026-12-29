@@ -1,0 +1,41 @@
+{
+    "name": "rightnow-client",
+    "version": "0.1.0",
+    "description": "Read and decrypt the data a RightNow user has shared with a connected app",
+    "type": "module",
+    "exports": {
+        ".": {
+            "bun": "./src/index.ts",
+            "types": "./src/index.ts",
+            "default": "./dist/index.js"
+        },
+        "./grant-crypto": "./src/grant-crypto.ts",
+        "./shapes": "./src/shapes.ts"
+    },
+    "bin": {
+        "rightnow-client": "./dist/cli.js"
+    },
+    "files": [
+        "dist",
+        "src",
+        "README.md"
+    ],
+    "engines": {
+        "node": ">=18"
+    },
+    "scripts": {
+        "build": "tsc -p tsconfig.json",
+        "prepack": "tsc -p tsconfig.json",
+        "test": "bun test"
+    },
+    "dependencies": {
+        "@noble/ciphers": "^2.2.0",
+        "@noble/curves": "^2.2.0",
+        "@noble/hashes": "^2.2.0"
+    },
+    "devDependencies": {
+        "@types/bun": "^1.3.14",
+        "@types/node": "^24",
+        "typescript": "~6.0.3"
+    }
+}

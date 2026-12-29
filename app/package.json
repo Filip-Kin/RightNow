@@ -61,7 +61,9 @@
     "react-native-web": "^0.21.2",
     "react-native-worklets": "0.8.3",
     "rightnow-api": "workspace:*",
-    "tailwindcss": "^3.4.13"
+    "tailwindcss": "^3.4.13",
+    "rightnow-client": "workspace:*",
+    "expo-clipboard": "~56.0.3"
   },
   "devDependencies": {
     "@babel/core": "^7.29.0",
