@@ -199,7 +199,7 @@ export default function ConnectedApps() {
                 <View key={a.id} style={styles.appRow}>
                   <View style={styles.appText}>
                     <Text style={styles.appName}>{a.name}</Text>
-                    <Text style={styles.meta}>{fieldsLabel(a.scope)}{a.scope.fromDate ? ` · From ${a.scope.fromDate}` : ""}</Text>
+                    <Text style={styles.meta}>{fieldsLabel(a.scope)}{a.scope.fromDate ? ` · From ${a.scope.fromDate.replace(/-(\d)(?!\d)/g, "-0$1")}` : ""}</Text>
                     <Text style={styles.meta}>{lastRead(a.lastPullAt)}</Text>
                     {sending(a) ? <Text style={styles.meta}>{sending(a)}</Text> : null}
                     {a.error ? <Text style={styles.rowError}>Sending failed: {a.error}</Text> : null}
