@@ -11,6 +11,7 @@ CREATE TABLE "grants" (
 	"created_at" timestamp (3) NOT NULL,
 	"revoked_at" timestamp (3),
 	"last_pull_at" timestamp (3),
+	"backfill_complete" boolean DEFAULT false NOT NULL,
 	CONSTRAINT "grants_token_hash_unique" UNIQUE("token_hash")
 );
 --> statement-breakpoint

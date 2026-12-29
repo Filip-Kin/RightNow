@@ -75,6 +75,21 @@ describe.skipIf(!local)('connected apps', async () => {
         await expect(a.api.grants.push({ grantId: g.grantId, records: [record()] })).rejects.toThrow(refused);
     });
 
+    test('only the owner marks a history complete', async () => {
+        const a = await user();
+        const b = await user();
+        const g = await grant(a.api);
+        const complete = async () => (await a.api.grants.list())[0].backfillComplete;
+        expect(await complete()).toBe(false);
+        await expect(b.api.grants.backfillComplete({ grantId: g.grantId })).rejects.toThrow('Unknown or revoked connected app');
+        expect(await complete()).toBe(false);
+        await a.api.grants.backfillComplete({ grantId: g.grantId });
+        await a.api.grants.backfillComplete({ grantId: g.grantId });
+        expect(await complete()).toBe(true);
+        await a.api.grants.revoke({ grantId: g.grantId });
+        await expect(a.api.grants.backfillComplete({ grantId: g.grantId })).rejects.toThrow('Unknown or revoked connected app');
+    });
+
     test('revoke deletes the records and the token gets 401', async () => {
         const a = await user();
         const g = await grant(a.api);

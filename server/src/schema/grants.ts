@@ -17,6 +17,8 @@ export const grantsTable = pgTable("grants", {
     created_at: timestamp({ precision: 3 }).notNull(),
     revoked_at: timestamp({ precision: 3 }),
     last_pull_at: timestamp({ precision: 3 }),
+    // Set by a device once the history in scope has all been accepted.
+    backfill_complete: boolean().notNull().default(false),
 }, (t) => ({
     userIdx: index("grants_user_idx").on(t.user_id),
 }));

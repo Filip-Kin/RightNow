@@ -234,24 +234,24 @@ async function connectedApps(session: string) {
             return { ciphertext: dec(sealed.ciphertext).toString('hex'), nonce: nonce.toString('hex') };
         })(),
     });
-    const grant = grantCrypto.grantString(grantId, token);
+    const grant = grantCrypto.grantString(grantId, token, grantCrypto.grantKeyFingerprint(gk));
 
     const note = 'private note text';
-    const entry = (hour: number, t: number, activity: number | null = 3) => ({
-        recordId: grantCrypto.grantRecordId(keys, { kind: 'entry', date: '2026-5-28', hour }),
-        ...grantCrypto.sealRecord(keys, { kind: 'entry', date: '2026-5-28', hour, activity, feeling: 4, source: 'manual' }),
-        deleted: activity === null, updatedAt: t,
-    });
+    const entry = (hour: number, t: number, activity: number | null = 3) => grantCrypto.sealRecord(
+        keys,
+        { recordId: grantCrypto.grantRecordId(keys, { kind: 'entry', date: '2026-5-28', hour }), updatedAt: t },
+        activity === null ? null : { kind: 'entry', date: '2026-5-28', hour, activity, feeling: 4, source: 'manual' },
+    );
     const t0 = 1_700_000_000_000;
     const pushed = await api.grants.push.mutate({
         grantId,
         records: [
             ...Array.from({ length: 24 }, (_, h) => entry(h, t0)),
-            {
-                recordId: grantCrypto.grantRecordId(keys, { kind: 'note', date: '2026-5-28' }),
-                ...grantCrypto.sealRecord(keys, { kind: 'note', date: '2026-5-28', text: note }),
-                deleted: false, updatedAt: t0,
-            },
+            grantCrypto.sealRecord(
+                keys,
+                { recordId: grantCrypto.grantRecordId(keys, { kind: 'note', date: '2026-5-28' }), updatedAt: t0 },
+                { kind: 'note', date: '2026-5-28', text: note },
+            ),
         ],
     });
     check('25 sealed records accepted', pushed.results.every((r) => r.accepted) && pushed.results.length === 25);
@@ -278,6 +278,33 @@ async function connectedApps(session: string) {
     check('wrong private key fails', await wrongKey.pull().then(() => false).catch(() => true));
     const listed = await api.grants.list.query();
     check('list shows the last read', listed.length === 1 && !!listed[0].lastPullAt);
+
+    check('history starts incomplete', listed[0].backfillComplete === false);
+    await api.grants.backfillComplete.mutate({ grantId });
+    check('history marked complete', (await api.grants.list.query())[0].backfillComplete);
+
+    const swapped = new RightNowClient({
+        baseUrl: origin, privateKey: consumer.privateKey,
+        // A server that substitutes its own grant key for the user's.
+        grant,
+        fetch: async (url, init) => (url.endsWith('/v1/grant')
+            ? Response.json({ grantId, wrappedKey: grantCrypto.wrapGrantKey(grantCrypto.generateGrantKey(), consumer.publicKey) })
+            : fetch(url, init)),
+    });
+    check('a substituted grant key is refused',
+        await swapped.pull().then(() => false).catch((e: unknown) => String(e).includes('does not match the grant code')));
+    const flipped = new RightNowClient({
+        baseUrl: origin, grant, privateKey: consumer.privateKey,
+        // A server that turns a live record into a deletion.
+        fetch: async (url, init) => {
+            const res = await fetch(url, init);
+            if (!url.includes('/records')) return res;
+            const page = (await res.json()) as { records: { deleted: boolean }[] };
+            page.records[0].deleted = !page.records[0].deleted;
+            return Response.json(page);
+        },
+    });
+    check('an altered delete flag is refused', (await flipped.pull()).failed.length === 1);
 
     const tables = async () => {
         const pool = new Pool({

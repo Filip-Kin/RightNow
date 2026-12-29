@@ -61,8 +61,19 @@ export const grantsRouter = router({
             ownerBlob: { ciphertext: r.owner_blob, nonce: r.owner_nonce },
             createdAt: r.created_at.getTime(),
             lastPullAt: r.last_pull_at?.getTime() ?? null,
+            backfillComplete: r.backfill_complete,
         }));
     }),
+
+    backfillComplete: protectedProcedure
+        .input(z.object({ grantId }))
+        .mutation(async ({ ctx, input }) => {
+            const [row] = await db.update(grantsTable).set({ backfill_complete: true })
+                .where(and(eq(grantsTable.id, input.grantId), eq(grantsTable.user_id, ctx.session.userId), isNull(grantsTable.revoked_at)))
+                .returning({ id: grantsTable.id });
+            if (!row) throw unknownGrant();
+            return { ok: true };
+        }),
 
     // Idempotent: revoking an unknown or already revoked grant of this user does nothing.
     revoke: protectedProcedure
