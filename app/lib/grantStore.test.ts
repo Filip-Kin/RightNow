@@ -42,6 +42,7 @@ interface ServerGrant {
 const serverGrants = new Map<string, ServerGrant>();
 let listDown = false;
 let pushDown = false;
+let refuses: (r: SealedRecord) => boolean = () => false; // records the server will not take
 let completeDown = false;
 let pushesAllowed = Infinity; // grant pushes that succeed before the line drops
 // Pages the next entries pull returns (cells another device wrote), and the
@@ -87,9 +88,12 @@ mock.module("./trpc", () => ({
                 expect(records.length).toBeLessThanOrEqual(500);
                 for (const r of records) {
                     g.log.push(r.recordId);
+                    if (refuses(r)) continue;
                     if ((g.records.get(r.recordId)?.updatedAt ?? -1) < r.updatedAt) g.records.set(r.recordId, r);
                 }
-                return { ok: true, count: records.length, results: records.map((r) => ({ recordId: r.recordId, accepted: true })) };
+                return { ok: true, count: records.length, results: records.map((r) => (refuses(r)
+                    ? { recordId: r.recordId, accepted: false, reason: "too_large" }
+                    : { recordId: r.recordId, accepted: true })) };
             } },
         },
     },
@@ -164,6 +168,7 @@ beforeEach(() => {
     serverGrants.clear();
     listDown = false;
     pushDown = false;
+    refuses = () => false;
     completeDown = false;
     pushesAllowed = Infinity;
     remote = [];
@@ -415,17 +420,71 @@ test("a history its creator left half sent is finished by another device after 1
     expect(serverGrants.get("g1")!.log).toHaveLength(sent);
 });
 
-test("a device that gathered a history waits 10 minutes before doing it again", async () => {
+test("a refused record is dropped and counted, and the history still completes", async () => {
+    const app = (last = await boot());
+    await app.entries.importEntries([1, 2, 3].map((hour) => ({ date: "2026-10-1", hour, activity: 3 })));
+    await app.entries.push();
+    const bad = new Date(2026, 9, 1, 2).getTime(); // the 02:00 record
+    refuses = (r) => r.updatedAt === bad;
+    const grant = await app.grants.addApp(code, all);
+    await app.entries.syncFresh();
+    await settle(app);
+
+    expect(hours(await consumer(grant))).toEqual(["2026-10-1 1 3 null", "2026-10-1 3 3 null"]);
+    expect(serverGrants.get("g1")!.backfillComplete).toBe(true);
+    expect(sqlite.query("SELECT COUNT(*) AS n FROM grant_dirty").get()).toEqual({ n: 0 });
+    expect(app.grants.getApps()[0]).toMatchObject({ complete: true, error: null, refused: { count: 1, reason: "too large" } });
+
+    // Nothing is sent again, also after a restart, and the count survives it.
+    const sent = serverGrants.get("g1")!.log.length;
+    app.grants.resetGrants();
+    const again = (last = await boot());
+    await again.entries.syncFresh();
+    await settle(again);
+    await again.grants.refreshGrants();
+    expect(serverGrants.get("g1")!.log).toHaveLength(sent);
+    expect(again.grants.getApps()[0].refused).toEqual({ count: 1, reason: "too large" });
+
+    // A new value for that hour is tried again, and an accepted one clears the line.
+    refuses = () => false;
+    await again.entries.setEntry("2026-10-1", 2, 4, 1);
+    await again.entries.push();
+    expect(again.grants.getApps()[0].refused).toBeNull();
+    expect(serverGrants.get("g1")!.log).toHaveLength(sent + 1);
+});
+
+test("a failed request is not a refusal", async () => {
     const app = (last = await boot());
     await app.entries.importEntries([{ date: "2026-10-1", hour: 1, activity: 3 }]);
     await app.grants.addApp(code, all);
+    pushDown = true;
+    await app.entries.syncFresh();
+    await settle(app);
+    expect(app.grants.getApps()[0]).toMatchObject({ complete: false, refused: null, error: "network request failed" });
+    expect(sqlite.query("SELECT COUNT(*) AS n FROM grant_dirty").get()).toEqual({ n: 2 });
+});
+
+test("a device gathers another's history at most once per app", async () => {
+    const creator = (last = await boot());
+    await creator.entries.importEntries([{ date: "2026-10-1", hour: 1, activity: 3 }]);
+    await creator.entries.push();
+    pushDown = true;
+    await creator.grants.addApp(code, all);
+    pushDown = false;
+
+    const other = await otherDevice();
     age("g1");
-    await app.grants.refreshGrants();
-    const now = Date.now();
-    await app.grants.backfillGrants(["g1"]);
-    await app.grants.flushGrants();
+    await other.grants.refreshGrants();
+    const later = Date.now() + 24 * 60 * 60_000;
+    expect(await other.grants.dueBackfills()).toEqual(["g1"]);
+    await other.grants.backfillGrants(["g1"]);
+    await other.grants.flushGrants();
     serverGrants.get("g1")!.backfillComplete = false; // as if the mark were lost
-    await app.grants.refreshGrants();
-    expect(await app.grants.dueBackfills(now + 9 * 60_000)).toEqual([]);
-    expect(await app.grants.dueBackfills(now + 12 * 60_000)).toEqual(["g1"]);
+    await other.grants.refreshGrants();
+    expect(await other.grants.dueBackfills(later)).toEqual([]);
+
+    other.grants.resetGrants(); // the same storage, a new process
+    const restarted = (last = await boot());
+    await restarted.grants.refreshGrants();
+    expect(await restarted.grants.dueBackfills(later)).toEqual([]);
 });

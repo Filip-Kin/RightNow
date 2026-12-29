@@ -115,6 +115,11 @@ export default function ConnectedApps() {
     if (!a.complete) return `Sending history${count}`;
     return count ? `Sending${count}` : null;
   };
+  const failure = (a: ConnectedApp) => {
+    if (a.error) return `Sending failed: ${a.error}`;
+    if (!a.refused) return null;
+    return `Sending failed: ${a.refused.reason} (${a.refused.count} record${a.refused.count === 1 ? "" : "s"})`;
+  };
   const name = connectName(code);
 
   const toggle = (label: string, value: boolean, onChange?: (v: boolean) => void) => (
@@ -205,7 +210,7 @@ export default function ConnectedApps() {
                     <Text style={styles.meta}>{fieldsLabel(a.scope)}{a.scope.fromDate ? ` · From ${a.scope.fromDate.replace(/-(\d)(?!\d)/g, "-0$1")}` : ""}</Text>
                     <Text style={styles.meta}>{lastRead(a.lastPullAt)}</Text>
                     {sending(a) ? <Text style={styles.meta}>{sending(a)}</Text> : null}
-                    {a.error ? <Text style={styles.rowError}>Sending failed: {a.error}</Text> : null}
+                    {failure(a) ? <Text style={styles.rowError}>{failure(a)}</Text> : null}
                   </View>
                   <TouchableOpacity accessibilityLabel={`Remove ${a.name}`} onPress={() => { void remove(a); }} hitSlop={10}>
                     <Text style={styles.remove}>Remove</Text>

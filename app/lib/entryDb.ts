@@ -65,6 +65,12 @@ function getDb(): Promise<SQLite.SQLiteDatabase> {
           key TEXT NOT NULL,
           PRIMARY KEY (grant_id, key)
         );
+        CREATE TABLE IF NOT EXISTS grant_refused (
+          grant_id TEXT NOT NULL,
+          key TEXT NOT NULL,
+          reason TEXT NOT NULL,
+          PRIMARY KEY (grant_id, key)
+        );
       `);
       // Databases created before the dirty column: every existing row is flagged,
       // so it is pushed once (the server is last-write-wins, a re-push is harmless).
@@ -173,7 +179,7 @@ export async function dbFlush(opts: {
 /** Wipe everything (logout / account switch). */
 export async function dbClearAll(): Promise<void> {
   const db = await getDb();
-  await exclusive(() => db.execAsync("DELETE FROM entries; DELETE FROM notes; DELETE FROM meta; DELETE FROM grants; DELETE FROM grant_dirty;"));
+  await exclusive(() => db.execAsync("DELETE FROM entries; DELETE FROM notes; DELETE FROM meta; DELETE FROM grants; DELETE FROM grant_dirty; DELETE FROM grant_refused;"));
 }
 
 // #region first pull
@@ -204,15 +210,23 @@ export interface GrantState {
 }
 export type DbGrant = GrantState & { id: string; row: string };
 
-export async function dbGrantsLoad(): Promise<{ grants: DbGrant[]; dirty: { grantId: string; key: string }[] }> {
+export async function dbGrantsLoad(): Promise<{
+  grants: DbGrant[];
+  dirty: { grantId: string; key: string }[];
+  refused: { grantId: string; key: string; reason: string }[]; // oldest first
+}> {
   const db = await getDb();
   const grants = await db.getAllAsync<{ id: string; row: string; backfill: number; sending: number; checked_at: number }>(
     "SELECT id, row, backfill, sending, checked_at FROM grants",
   );
   const dirty = await db.getAllAsync<{ grant_id: string; key: string }>("SELECT grant_id, key FROM grant_dirty");
+  const refused = await db.getAllAsync<{ grant_id: string; key: string; reason: string }>(
+    "SELECT grant_id, key, reason FROM grant_refused ORDER BY rowid",
+  );
   return {
     grants: grants.map((g) => ({ id: g.id, row: g.row, backfill: !!g.backfill, sending: !!g.sending, checkedAt: g.checked_at })),
     dirty: dirty.map((d) => ({ grantId: d.grant_id, key: d.key })),
+    refused: refused.map((r) => ({ grantId: r.grant_id, key: r.key, reason: r.reason })),
   };
 }
 
@@ -230,6 +244,7 @@ export async function dbGrantDrop(id: string): Promise<void> {
   const db = await getDb();
   await exclusive(() => db.withTransactionAsync(async () => {
     await db.runAsync("DELETE FROM grant_dirty WHERE grant_id = ?", [id]);
+    await db.runAsync("DELETE FROM grant_refused WHERE grant_id = ?", [id]);
     await db.runAsync("DELETE FROM grants WHERE id = ?", [id]);
   }));
 }
@@ -260,13 +275,21 @@ export async function dbGrantBackfilled(grant: DbGrant, keys: string[]): Promise
   }));
 }
 
-export async function dbGrantDirtyRemove(id: string, keys: string[]): Promise<void> {
+/** After a send: take the finished and the refused keys off the queue, and keep
+ *  the refused ones with their reason, all in one step. */
+export async function dbGrantSettle(id: string, done: string[], refused: { key: string; reason: string }[]): Promise<void> {
+  const keys = [...done, ...refused.map((r) => r.key)];
   if (!keys.length) return;
   const db = await getDb();
   await exclusive(() => db.withTransactionAsync(async () => {
     for (let i = 0; i < keys.length; i += FLUSH_CHUNK) {
       const slice = keys.slice(i, i + FLUSH_CHUNK);
-      await db.runAsync(`DELETE FROM grant_dirty WHERE grant_id = ? AND key IN (${slice.map(() => "?").join(", ")})`, [id, ...slice]);
+      const marks = slice.map(() => "?").join(", ");
+      await db.runAsync(`DELETE FROM grant_dirty WHERE grant_id = ? AND key IN (${marks})`, [id, ...slice]);
+      await db.runAsync(`DELETE FROM grant_refused WHERE grant_id = ? AND key IN (${marks})`, [id, ...slice]);
+    }
+    for (const r of refused) {
+      await db.runAsync("INSERT INTO grant_refused (grant_id, key, reason) VALUES (?, ?, ?)", [id, r.key, r.reason]);
     }
   }));
 }

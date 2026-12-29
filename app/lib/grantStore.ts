@@ -10,7 +10,7 @@ import { trpc } from "./trpc";
 import { getDEK } from "./auth";
 import { openJson, sealJson } from "./crypto";
 import {
-    dbGrantBackfilled, dbGrantDirtyAdd, dbGrantDirtyRemove, dbGrantDrop, dbGrantPut, dbGrantsLoad,
+    dbGrantBackfilled, dbGrantDirtyAdd, dbGrantDrop, dbGrantPut, dbGrantSettle, dbGrantsLoad,
     type DbGrant, type GrantState,
 } from "./entryDb";
 import {
@@ -45,6 +45,8 @@ interface Grant extends GrantState {
     owner: OwnerData;
     keys: GrantKeys;
     dirty: Set<string>;
+    /** Keys the server will not take, by reason; the latest refusal is last. */
+    refused: Map<string, string>;
     progress: { done: number; total: number } | null;
     error: string | null;
 }
@@ -58,13 +60,16 @@ export interface ConnectedApp {
     complete: boolean;
     progress: { done: number; total: number } | null;
     error: string | null;
+    /** Records given up on because the server refused them. */
+    refused: { count: number; reason: string } | null;
 }
 
 const BATCH = 500; // the server's cap per push
 const YIELD_EVERY = 500;
 /** Longest ciphertext the server takes for a grant record (hex characters). */
 const CIPHERTEXT_MAX = 4352;
-/** How long a history may stay incomplete before another device sends it too. */
+/** How long a history may stay incomplete before another device sends it too
+ *  (once per device and app). */
 export const BACKFILL_RETRY_MS = 10 * 60 * 1000;
 
 let grants = new Map<string, Grant>();
@@ -94,7 +99,7 @@ const fresh: GrantState = { backfill: false, sending: false, checkedAt: 0 };
 function openGrant(dek: Uint8Array, row: ServerRow, state: GrantState): Grant {
     const owner = openJson<OwnerData>(dek, row.ownerBlob);
     return {
-        row, owner, keys: deriveGrantKeys(fromHex(owner.gk)), dirty: new Set(), progress: null, error: null,
+        row, owner, keys: deriveGrantKeys(fromHex(owner.gk)), dirty: new Set(), refused: new Map(), progress: null, error: null,
         backfill: state.backfill, sending: state.sending, checkedAt: state.checkedAt,
     };
 }
@@ -117,6 +122,7 @@ function load(): Promise<void> {
             }
         }
         for (const d of saved.dirty) grants.get(d.grantId)?.dirty.add(d.key);
+        for (const r of saved.refused) grants.get(r.grantId)?.refused.set(r.key, r.reason);
         emit();
     })().catch((e) => { loading = null; throw e; });
     return loading;
@@ -174,16 +180,14 @@ export async function flagGrantChanges(changes: Change[]): Promise<boolean> {
     return current && flagged;
 }
 
-/** Apps whose history this device should gather: its own new ones, and any that
- *  has stayed incomplete too long (the device sending it may be gone). */
+/** Apps whose history this device should gather: its own new ones, and any
+ *  left incomplete too long (the device sending it may be gone). The latter only
+ *  if this device has never gathered it; what it gathered stays queued. */
 export async function dueBackfills(now: number = Date.now()): Promise<string[]> {
     await load();
     return [...grants]
-        .filter(([, g]) => g.backfill || (
-            !g.row.backfillComplete
-            && !(g.sending && g.dirty.size)
-            && now - Math.max(g.row.createdAt, g.checkedAt) > BACKFILL_RETRY_MS
-        ))
+        .filter(([, g]) => g.backfill
+            || (!g.row.backfillComplete && !g.checkedAt && now - g.row.createdAt > BACKFILL_RETRY_MS))
         .map(([id]) => id);
 }
 
@@ -275,29 +279,47 @@ async function sendGrant(id: string, grant: Grant): Promise<void> {
         emit();
         await tick();
         const done: string[] = [];
+        // A refusal is final (the server judged the record itself), unlike a
+        // failed request, which throws and leaves every key queued.
+        const refused: { key: string; reason: string }[] = [];
         const batch: Built[] = [];
+        const refuse = (b: Built, reason: string) => {
+            console.error(`[grants] record refused, dropped: ${b.record.recordId}, ${reason}`);
+            refused.push({ key: b.key, reason });
+        };
         for (const key of keys.slice(i, i + BATCH)) {
             const built = build(grant, key);
             if (!built) done.push(key);
-            else if (built.record.ciphertext.length > CIPHERTEXT_MAX) console.error(`[grants] record too large to send: ${built.record.recordId}`);
+            else if (built.record.ciphertext.length > CIPHERTEXT_MAX) refuse(built, "too_large");
             else batch.push(built);
         }
         if (batch.length) {
             const res = await trpc.grants.push.mutate({ grantId: id, records: batch.map((b) => b.record) });
-            const accepted = new Set<string | null>();
-            for (const r of res.results) {
-                if (r.accepted) accepted.add(r.recordId);
-                else console.error(`[grants] record refused: ${r.recordId}, ${"reason" in r ? r.reason : ""}`);
+            const results = new Map(res.results.map((r) => [r.recordId, r]));
+            for (const b of batch) {
+                const result = results.get(b.record.recordId);
+                // Changed since it was sealed: the new value is still to be sent.
+                if (!result || !b.unchanged()) continue;
+                if (result.accepted) done.push(b.key);
+                else refuse(b, ("reason" in result && result.reason) || "refused");
             }
-            for (const b of batch) if (accepted.has(b.record.recordId) && b.unchanged()) done.push(b.key);
         }
         if (at !== epoch) return;
-        for (const key of done) grant.dirty.delete(key);
-        await dbGrantDirtyRemove(id, done);
+        for (const key of done) {
+            grant.dirty.delete(key);
+            grant.refused.delete(key);
+        }
+        for (const { key, reason } of refused) {
+            grant.dirty.delete(key);
+            grant.refused.delete(key);
+            grant.refused.set(key, reason);
+        }
+        await dbGrantSettle(id, done, refused);
     }
 }
 
-/** The history is all accepted: tell the server, so no other device sends it. */
+/** The history is all accepted or refused for good: tell the server, so no other
+ *  device sends it. */
 async function complete(id: string, grant: Grant): Promise<void> {
     if (!grant.row.backfillComplete) {
         await trpc.grants.backfillComplete.mutate({ grantId: id });
@@ -382,6 +404,9 @@ export function getApps(): ConnectedApp[] {
         .map((g) => ({
             id: g.row.id, name: g.owner.name, scope: g.owner.scope, lastPullAt: g.row.lastPullAt,
             complete: g.row.backfillComplete, progress: g.progress, error: g.error,
+            refused: g.refused.size
+                ? { count: g.refused.size, reason: [...g.refused.values()][g.refused.size - 1].replace(/_/g, " ") }
+                : null,
         }));
 }
 
