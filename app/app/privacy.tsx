@@ -46,7 +46,7 @@ const SECTIONS: { heading: string; body: string }[] = [
   {
     heading: "How your data is used",
     body:
-      "Only to provide the app: store and sync your encrypted entries, authenticate you, and optionally auto-fill sleep. We do not sell or share your personal data with third parties, and we do not use it for advertising.",
+      "Only to provide the app: store and sync your encrypted entries, authenticate you, and optionally auto-fill sleep. We do not sell your personal data, and we do not use it for advertising. It is shared only with apps you connect, encrypted to that app's key.",
   },
   {
     heading: "Storage, retention, and your choices",

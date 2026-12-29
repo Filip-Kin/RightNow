@@ -19,7 +19,7 @@ const SECTIONS: [string, string][] = [
     ["Technical data",
         "We keep a session token so you stay signed in, and your IP address is used transiently to rate-limit abuse of the sign-in endpoints. RightNow contains no advertising SDKs, no analytics trackers, and no third-party profiling."],
     ["How your data is used",
-        "Only to provide the app: store and sync your encrypted entries, authenticate you, and optionally auto-fill sleep. We do not sell or share your personal data with third parties, and we do not use it for advertising."],
+        "Only to provide the app: store and sync your encrypted entries, authenticate you, and optionally auto-fill sleep. We do not sell your personal data, and we do not use it for advertising. It is shared only with apps you connect, encrypted to that app's key."],
     ["Storage, retention, and your choices",
         "Encrypted data is stored on our hosted server until you delete it or your account. Your decrypted data and your encryption key live only on your devices. At any time you can export a full backup, remove the optional email/password backup, revoke Health Connect access, and delete your account along with all server-side data."],
     ["Children",
