@@ -1,6 +1,7 @@
 {
     "name": "rightnow-client",
     "version": "0.1.0",
+    "private": true,
     "description": "Read and decrypt the data a RightNow user has shared with a connected app",
     "type": "module",
     "exports": {
@@ -25,7 +26,6 @@
     },
     "scripts": {
         "build": "tsc -p tsconfig.json",
-        "prepack": "tsc -p tsconfig.json",
         "test": "bun test"
     },
     "dependencies": {

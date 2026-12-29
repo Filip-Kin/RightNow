@@ -10,9 +10,10 @@ import { DEFAULT_BASE_URL, RightNowClient, RightNowError } from "./client.js";
 import { mergeRecords, storeYears, toCsv, toJson, type Store } from "./export.js";
 import { connectString, fromBase64Url, generateKeypair, publicKeyOf, toBase64Url } from "./grant-crypto.js";
 
-const USAGE = `rightnow-client init [--name <name>]
-rightnow-client connect <grant code> [--base-url <url>]
-rightnow-client export --format csv|json --out <file> [--year <yyyy>] [--metric activity|feeling]
+const USAGE = `From the repository root:
+bun sdk/src/cli.ts init [--name <name>]
+bun sdk/src/cli.ts connect <grant code> [--base-url <url>]
+bun sdk/src/cli.ts export --format csv|json --out <file> [--year <yyyy>] [--metric activity|feeling]
 Common: --dir <state directory> (default $RIGHTNOW_DIR or ~/.config/rightnow-client)`;
 
 interface KeyFile { privateKey: string; name: string }
