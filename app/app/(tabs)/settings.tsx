@@ -13,6 +13,7 @@ import { SyncBar } from "@/components/SyncBar";
 import { isHealthAvailable, openHealthSettings } from "@/lib/health";
 import { exportYearPdf, exportYearCsv } from "@/lib/exportYear";
 import { syncHealthSleep } from "@/lib/healthSync";
+import { sleepSyncStatus } from "@/lib/healthSyncGate";
 import { getActivities, activityColor } from "@/lib/activities";
 import { useTzStatus, beginManualTrip, resolveTravel, getTravelPreview } from "@/lib/timezone";
 import { useTheme, useThemedStyles, type Colors } from "@/lib/theme";
@@ -304,6 +305,7 @@ export default function Settings() {
                   </TouchableOpacity>
                   {sleepBusy ? <ActivityIndicator color={c.primary} /> : null}
                 </View>
+                <Text style={styles.sleepMsg}>{sleepSyncStatus(config, config.hour24, Date.now())}</Text>
                 {sleepMsg ? <Text style={styles.sleepMsg}>{sleepMsg}</Text> : null}
               </>
             ) : null}

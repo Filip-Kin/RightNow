@@ -1,5 +1,6 @@
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import { useEffect, useState } from "react";
+import type { SyncSource } from "./healthSyncGate";
 
 export type ThemePref = "light" | "dark" | "system";
 
@@ -26,6 +27,11 @@ export interface Config {
   // manual entry. iOS/HealthKit is a later pass.
   healthSleepEnabled: boolean;
   lastHealthSyncAt: number; // epoch ms of the last successful health read (0 = never)
+  // Outcome of the last health sync from any path, so a silent failure is visible.
+  // Time, source and error text only; never sleep data.
+  lastHealthSyncAttemptAt: number; // epoch ms (0 = never)
+  lastHealthSyncError: string | null;
+  lastHealthSyncSource: SyncSource | null;
   // Whether the post-sign-in "set up this device" flow has been completed/dismissed
   // on this device (notifications, battery optimization, Health permissions).
   deviceSetupDone: boolean;
@@ -54,6 +60,9 @@ function parse(value: string | null): Config {
   config.theme ??= "system";
   config.healthSleepEnabled ??= false;
   config.lastHealthSyncAt ??= 0;
+  config.lastHealthSyncAttemptAt ??= 0;
+  config.lastHealthSyncError ??= null;
+  config.lastHealthSyncSource ??= null;
   config.deviceSetupDone ??= false;
   config.initialSyncDone ??= false;
   config.timezoneHandlingEnabled ??= true;

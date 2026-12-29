@@ -40,15 +40,16 @@ if (Platform.OS === "android") {
     // Fill sleep from Health Connect in the background, so the hourly nudge (which
     // the alarm kicks this task from) stops nagging for hours you were asleep - and
     // then ask the native scheduler to drop those hours from the live notification.
-    // Guarded exactly like the foreground path: only after one successful manual
-    // sync (never auto-run the Health layer cold), and throttled hourly inside.
+    // Runs on every wake while sleep auto-fill is on (not throttled here), never
+    // prompts, and is skipped without the key. The outcome is recorded in config.
     try {
       const { ensureConfig, getConfig } = await import("./lib/config");
       await ensureConfig();
       const cfg = getConfig();
-      if (cfg?.healthSleepEnabled && cfg.lastHealthSyncAt > 0) {
+      const { getDEK } = await import("./lib/auth");
+      if (cfg?.healthSleepEnabled && getDEK()) {
         const { syncHealthSleep } = await import("./lib/healthSync");
-        await syncHealthSleep(); // opts default -> no permission prompt (background)
+        await syncHealthSleep(Date.now(), { prompt: false, source: "background" });
         const { flushFilled } = await import("./lib/filledHours");
         await flushFilled(); // ledger on disk before native re-reads it
       }

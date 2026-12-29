@@ -1,12 +1,15 @@
 // Glue between the Health facade, the pure sleep mapping, and the entry store.
 // Reads recent sleep sessions, maps them to asleep hours, and fills the unlogged
 // ones with the configured Sleep activity. Safe to call repeatedly (on toggle,
-// on "Sync now", and on app foreground); it's a no-op when disabled.
-import { ensureConfig, getConfig } from "./config";
+// on "Sync now", on app foreground and from the headless task); it's a no-op when
+// disabled.
+import { ensureConfig } from "./config";
 import { getDEK } from "./auth";
 import { isHealthAvailable, hasSleepPermission, requestSleepPermission, readSleepSessions } from "./health";
 import { sleepHours } from "./sleepFill";
+import { shouldAutoSync, type SyncSource } from "./healthSyncGate";
 import { fillHealthSleep } from "./entries";
+import { loadFilled } from "./filledHours";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 const BACKFILL_DAYS = 30; // routine (foreground) sync window
@@ -14,10 +17,7 @@ const BACKFILL_DAYS = 30; // routine (foreground) sync window
 // logging get filled too. Far enough back to cover any imported data; Health
 // Connect only returns what it actually has, and fill only touches empty hours.
 const FULL_HISTORY_START_MS = new Date(2015, 0, 1).getTime();
-// Don't hammer Health Connect on every foreground; once an hour is plenty.
-const FOREGROUND_MIN_INTERVAL_MS = 60 * 60 * 1000;
-
-let inFlight: Promise<number> | null = null;
+let inFlight: Promise<HealthSyncResult> | null = null;
 
 export interface HealthSyncResult {
   ok: boolean;
@@ -35,65 +35,83 @@ interface SyncOptions {
   prompt?: boolean;
   // Backfill the whole history (manual sync) vs. just the recent window (foreground).
   fullHistory?: boolean;
+  // Who asked, recorded with the outcome. Defaults to "manual".
+  source?: SyncSource;
 }
 
 /**
  * Run one sleep sync. `now` is injectable for tests. Returns how many hours were
- * filled. Coalesces concurrent calls so a foreground + manual tap don't double-run.
+ * filled. Automatic callers coalesce onto a run already in flight. A manual call
+ * waits for it and then runs its own, so it keeps its prompt and full history.
+ * Every finished run records its time, source and error in config.
  */
 export async function syncHealthSleep(now = Date.now(), opts: SyncOptions = {}): Promise<HealthSyncResult> {
-  const wantPrompt = opts.prompt === true;
+  const source = opts.source ?? "manual";
   const cfg = await ensureConfig();
   if (!cfg.healthSleepEnabled) return { ok: false, filled: 0, reason: "disabled" };
-  if (inFlight) {
-    const filled = await inFlight;
-    return { ok: true, filled };
+  while (inFlight) {
+    const other = await inFlight;
+    if (source !== "manual") return other;
   }
-  const run = (async () => {
-    if (!(await isHealthAvailable())) throw new Error("unavailable");
-    const granted = wantPrompt ? await requestSleepPermission() : await hasSleepPermission();
-    if (!granted) throw new Error("denied");
-    const sinceMs = opts.fullHistory ? FULL_HISTORY_START_MS : now - BACKFILL_DAYS * DAY_MS;
-    const sessions = await readSleepSessions(sinceMs, now);
-    const slots = sleepHours(sessions);
-    const filled = await fillHealthSleep(slots, 0); // Sleep is permanently activity index 0
-    // Dev-only: never log the actual sleep timeline (real health data) to logcat in
-    // a release build. Counts only, gated behind __DEV__.
-    if (__DEV__) {
-      // eslint-disable-next-line no-console
-      console.warn("[health] mapped", slots.length, "sleep hours,", filled, "newly filled");
+  const run = (async (): Promise<HealthSyncResult> => {
+    try {
+      if (!(await isHealthAvailable())) throw new Error("unavailable");
+      const granted = opts.prompt === true ? await requestSleepPermission() : await hasSleepPermission();
+      if (!granted) throw new Error("denied");
+      const sinceMs = opts.fullHistory ? FULL_HISTORY_START_MS : now - BACKFILL_DAYS * DAY_MS;
+      const sessions = await readSleepSessions(sinceMs, now);
+      const slots = sleepHours(sessions);
+      // The headless process may not have the ledger in memory yet; marking hours
+      // into an unloaded ledger would overwrite the file.
+      await loadFilled();
+      const filled = await fillHealthSleep(slots, 0); // Sleep is permanently activity index 0
+      // Dev-only: never log the actual sleep timeline (real health data) to logcat in
+      // a release build. Counts only, gated behind __DEV__.
+      if (__DEV__) {
+        // eslint-disable-next-line no-console
+        console.warn("[health] mapped", slots.length, "sleep hours,", filled, "newly filled");
+      }
+      cfg.lastHealthSyncAt = now;
+      cfg.lastHealthSyncError = null;
+      return { ok: true, filled };
+    } catch (e) {
+      const reason = (e as Error)?.message || "error";
+      console.error(`[health] ${source} sync failed:`, reason);
+      cfg.lastHealthSyncError = errorText(reason);
+      return { ok: false, filled: 0, reason };
+    } finally {
+      cfg.lastHealthSyncAttemptAt = now;
+      cfg.lastHealthSyncSource = source;
     }
-    cfg.lastHealthSyncAt = now;
-    return filled;
   })();
   inFlight = run;
   try {
-    const filled = await run;
-    return { ok: true, filled };
-  } catch (e) {
-    return { ok: false, filled: 0, reason: (e as Error)?.message || "error" };
+    return await run;
   } finally {
     inFlight = null;
   }
 }
 
+function errorText(reason: string): string {
+  if (reason === "denied") return "Sleep access not granted";
+  if (reason === "unavailable") return "Health Connect unavailable";
+  return reason;
+}
+
 /**
- * Foreground hook: fire-and-forget. Deliberately conservative - it does nothing
- * until a manual sync has already succeeded once (`lastHealthSyncAt > 0`), so the
- * app never touches the Health Connect native layer automatically on startup.
- * That's what guarantees a Health problem can't put the app in a launch crash
- * loop: the risky path only runs after the user has confirmed it works once.
+ * Foreground hook: fire-and-forget. Runs whenever sleep auto-fill is on, throttled
+ * by shouldAutoSync. It never prompts: without the sleep permission the run is
+ * recorded as failed and nothing is read. It does not wait for a successful manual
+ * sync first, so a failed first sync during device setup is retried here.
  */
 export async function maybeSyncHealthOnForeground(now = Date.now()): Promise<void> {
   // Await the config load: getConfig() is undefined until AsyncStorage resolves, and
   // reading it too early made the whole auto-sync silently no-op (the "sleep only
   // fills on manual sync" regression).
   const cfg = await ensureConfig();
-  if (!cfg.healthSleepEnabled) return;
-  if (!(cfg.lastHealthSyncAt > 0)) return; // never auto-run before a successful manual sync
-  if (now - cfg.lastHealthSyncAt < FOREGROUND_MIN_INTERVAL_MS) return;
+  if (!shouldAutoSync(cfg, now)) return;
   // Locked (no key yet): fillHealthSleep would throw; skip now, a later foreground
   // with the key will run it rather than burning the attempt on a guaranteed failure.
   if (!getDEK()) return;
-  await syncHealthSleep(now, { prompt: false });
+  await syncHealthSleep(now, { prompt: false, source: "foreground" });
 }
