@@ -7,6 +7,9 @@
  * Run against a live server:  API_URL=http://localhost:3939/api bun run scripts/e2e.ts
  * With DB_HOST etc. set to that server's local database, the connected-apps part
  * also reads the tables and checks that they hold no plaintext.
+ *
+ * Every account it registers is deleted again at the end, also when a step
+ * throws, so it is safe to run against a live server.
  */
 import { createTRPCClient, httpBatchLink } from '@trpc/client';
 import {
@@ -81,7 +84,57 @@ function check(name: string, cond: boolean) {
     else { fail++; console.log(`  ✗ ${name}`); }
 }
 
-async function main() {
+// #region cleanup
+/** Accounts this run registered, with every token it holds for them. */
+interface Account { userId: string; email: string; sessions: string[]; grantTokens: string[] }
+const accounts: Account[] = [];
+
+const reasonOf = (e: unknown) => (e instanceof Error ? e.message : String(e));
+const grantStatus = async (token: string) =>
+    (await fetch(`${new URL(API_URL).origin}/v1/grant`, { headers: { authorization: `Bearer ${token}` } })).status;
+const sessionStatus = (token: string) => client(token).auth.me.query()
+    .then(() => 200)
+    .catch((e: unknown) => (e as { data?: { httpStatus?: number } }).data?.httpStatus ?? 0);
+
+async function removeAccounts() {
+    console.log('cleanup');
+    for (const account of accounts) {
+        const api = client(account.sessions[0]);
+        // A grant that is live at the moment of deletion, so its 401 afterwards
+        // is the deletion's doing and not an earlier revoke.
+        try {
+            const token = grantCrypto.generateGrantToken();
+            await api.grants.create.mutate({
+                consumerPubkey: randomBytes(32).toString('hex'),
+                tokenHash: grantCrypto.hashGrantToken(token),
+                wrappedKey: {
+                    ephemeralPub: randomBytes(32).toString('hex'),
+                    nonce: randomBytes(24).toString('hex'),
+                    ciphertext: randomBytes(48).toString('hex'),
+                },
+                ownerBlob: { ciphertext: randomBytes(64).toString('hex'), nonce: randomBytes(24).toString('hex') },
+            });
+            account.grantTokens.push(token);
+            check('grant token works before the account is deleted', (await grantStatus(token)) === 200);
+        } catch (e) {
+            check(`live grant before deletion: ${reasonOf(e)}`, false);
+        }
+        try {
+            await api.auth.deleteAccount.mutate();
+            check(`account ${account.userId} deleted`, true);
+            const sessions = await Promise.all(account.sessions.map(sessionStatus));
+            check(`its ${sessions.length} session tokens are refused`, sessions.every((status) => status === 401));
+            const grants = await Promise.all(account.grantTokens.map(grantStatus));
+            check(`its ${grants.length} grant tokens get 401`, grants.every((status) => status === 401));
+        } catch (e) {
+            check(`cleanup of ${account.userId}: ${reasonOf(e)}`, false);
+            console.log(`  LEFTOVER? user ${account.userId} ${account.email}`);
+        }
+    }
+}
+// #endregion
+
+async function run() {
     const email = `e2e+${randomBytes(4).toString('hex')}@example.com`;
     const password = 'correct horse battery staple';
     const recoveryCode = randomBytes(32).toString('hex'); // 256-bit, high entropy
@@ -99,6 +152,9 @@ async function main() {
         authTokenRc: rc.authToken,
         wrappedDekRc: wrapRc.ciphertext, wrappedDekRcNonce: wrapRc.nonce,
     });
+    const account: Account = { userId: reg.userId, email, sessions: [reg.token], grantTokens: [] };
+    accounts.push(account);
+    console.log(`  registered user ${reg.userId} (${email})`);
     check('register returns a session token', !!reg.token);
 
     // --- push two encrypted cells ---
@@ -121,6 +177,7 @@ async function main() {
     // --- pull + decrypt with the recovered DEK ---
     console.log('pull');
     const k2 = dekKeys(dekFromRc);
+    account.sessions.push(signin.token);
     const login = signin; // alias: subsequent calls use this session token
     const pulled = await client(login.token).entries.pull.query({});
     check('pull returns both cells', pulled.records.length === 2);
@@ -189,6 +246,7 @@ async function main() {
     check('backupStatus reports the backup email', status.email === email);
 
     const pwLogin = await client().auth.login.mutate({ email, authTokenPw: pw.authToken });
+    account.sessions.push(pwLogin.token);
     const dekFromPw = aeadOpen(pw.kek, pwLogin.wrappedDekPw, pwLogin.wrappedDekPwNonce);
     check('DEK unwrapped via email+password equals original', dekFromPw.equals(dek));
 
@@ -205,16 +263,23 @@ async function main() {
     const noToken = await client().entries.pull.query({}).then(() => false).catch(() => true);
     check('entries.pull rejected without token', noToken);
 
-    await connectedApps(reg.token);
+    await connectedApps(account);
+}
 
-    console.log(`\n${pass} passed, ${fail} failed`);
+async function main() {
+    try {
+        await run();
+    } finally {
+        await removeAccounts();
+        console.log(`\n${pass} passed, ${fail} failed`);
+    }
     process.exit(fail === 0 ? 0 : 1);
 }
 
 // #region connected apps: the app side seals, an external consumer pulls over REST
-async function connectedApps(session: string) {
+async function connectedApps(account: Account) {
     console.log('connected app');
-    const api = client(session);
+    const api = client(account.sessions[0]);
     const consumer = grantCrypto.generateKeypair();
     const name = 'Secret Dashboard Name';
     const connect = grantCrypto.parseConnectString(grantCrypto.connectString(consumer.publicKey, name));
@@ -234,6 +299,7 @@ async function connectedApps(session: string) {
             return { ciphertext: dec(sealed.ciphertext).toString('hex'), nonce: nonce.toString('hex') };
         })(),
     });
+    account.grantTokens.push(token);
     const grant = grantCrypto.grantString(grantId, token, grantCrypto.grantKeyFingerprint(gk));
 
     const note = 'private note text';
