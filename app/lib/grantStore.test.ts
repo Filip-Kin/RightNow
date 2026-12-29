@@ -242,3 +242,13 @@ test("an app removed elsewhere loses its pending changes", async () => {
     expect(app.grants.getApps()).toEqual([]);
     expect(sqlite.query("SELECT COUNT(*) AS n FROM grant_dirty").get()).toEqual({ n: 0 });
 });
+
+test("a failing grant table does not stop the account's own push", async () => {
+    const app = (last = await boot());
+    await app.grants.addApp(code, all);
+    sqlite.exec("DROP TABLE grant_dirty");
+    await app.entries.setEntry("2026-10-7", 1, 1, 1);
+    await app.entries.push();
+    // The cell went to the server but stays flagged, to be offered to the app later.
+    expect(sqlite.query("SELECT dirty FROM entries").get()).toEqual({ dirty: 1 });
+});

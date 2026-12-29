@@ -815,7 +815,10 @@ async function runSync(onProgress?: (done: number, total: number, phase?: "push"
     await pushCells((sent, ptotal) => report(sent, ptotal, "push"));
     // Read before the pull: an app added while it runs waits for the next sync,
     // whose pull is sure to include everything logged before it was added.
-    const backfills = await pendingBackfills();
+    const backfills = await pendingBackfills().catch((e) => {
+        console.error("[grants] backfill check failed:", e);
+        return [];
+    });
 
     const cfgId = configCellId(dek);
     // Pull is paginated: loop until the server says there's nothing left. `total`
@@ -945,6 +948,6 @@ export async function fullResync(onProgress?: (done: number, total: number, phas
     diskCursor = true;
     await persist();
     // The activity list is not re-flagged above; connected apps get it again too.
-    await flagGrantChanges([{ kind: "taxonomy" }]).catch((e) => console.error("[grants] flag failed:", e));
+    await flagGrantChanges([{ kind: "taxonomy" }]);
     await sync(onProgress);
 }

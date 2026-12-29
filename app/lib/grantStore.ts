@@ -142,9 +142,10 @@ export function refreshGrants(): Promise<void> {
 }
 
 /**
- * Flag local changes for every app that may see them. Returns false when the list
- * could not be fetched: the caller then keeps its own flags, so an app this
- * device has not heard of yet gets the change on a later push.
+ * Flag local changes for every app that may see them. Returns false when that
+ * could not be done for sure (list not fetched, local database failing): the
+ * caller then keeps its own flags and the changes are flagged on a later push.
+ * Never throws, so the account's own sync goes on.
  */
 export async function flagGrantChanges(changes: Change[]): Promise<boolean> {
     let current = true;
@@ -155,13 +156,18 @@ export async function flagGrantChanges(changes: Change[]): Promise<boolean> {
         // A server without connected apps has none to miss.
         current = (e as { data?: { code?: string } }).data?.code === "NOT_FOUND";
     }
-    await load();
-    for (const [id, grant] of grants) {
-        const keys = keysFor(grant.owner.scope, changes).filter((k) => !grant.dirty.has(k));
-        if (!keys.length) continue;
-        for (const k of keys) grant.dirty.add(k);
-        // Written before the caller clears its own flags; a failure reaches it.
-        await dbGrantDirtyAdd(id, keys);
+    try {
+        await load();
+        for (const [id, grant] of grants) {
+            const keys = keysFor(grant.owner.scope, changes).filter((k) => !grant.dirty.has(k));
+            if (!keys.length) continue;
+            // Stored before the caller clears its own flags.
+            await dbGrantDirtyAdd(id, keys);
+            for (const k of keys) grant.dirty.add(k);
+        }
+    } catch (e) {
+        console.error("[grants] flag failed:", reasonOf(e));
+        return false;
     }
     return current;
 }
