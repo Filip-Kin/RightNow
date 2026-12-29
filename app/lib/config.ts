@@ -32,6 +32,9 @@ export interface Config {
   lastHealthSyncAttemptAt: number; // epoch ms (0 = never)
   lastHealthSyncError: string | null;
   lastHealthSyncSource: SyncSource | null;
+  // End of the latest sleep of 3 hours or more, from the last health read (0 = none).
+  // Sets how far back the hourly prompt looks (see floorMs in lib/filledHours).
+  lastWakeMs: number;
   // Whether the post-sign-in "set up this device" flow has been completed/dismissed
   // on this device (notifications, battery optimization, Health permissions).
   deviceSetupDone: boolean;
@@ -63,6 +66,7 @@ function parse(value: string | null): Config {
   config.lastHealthSyncAttemptAt ??= 0;
   config.lastHealthSyncError ??= null;
   config.lastHealthSyncSource ??= null;
+  config.lastWakeMs ??= 0;
   config.deviceSetupDone ??= false;
   config.initialSyncDone ??= false;
   config.timezoneHandlingEnabled ??= true;

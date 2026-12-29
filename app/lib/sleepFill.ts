@@ -7,6 +7,8 @@
 // a sleep that ends at 7:05 doesn't claim the whole 7:00 hour.
 
 const HOUR_MS = 60 * 60 * 1000;
+// A shorter session is a nap and does not count as waking up.
+const MAIN_SLEEP_MS = 3 * HOUR_MS;
 
 export interface SleepSession {
   start: number; // epoch ms
@@ -52,4 +54,9 @@ export function sleepHours(sessions: SleepSession[], threshold = 0.5): SleepSlot
   return [...seen.values()].sort((a, b) =>
     a.date === b.date ? a.hour - b.hour : a.date < b.date ? -1 : 1,
   );
+}
+
+/** End of the latest session that lasted at least 3 hours, or 0 when there is none. */
+export function latestWakeMs(sessions: SleepSession[]): number {
+  return sessions.reduce((wake, s) => (s.end - s.start >= MAIN_SLEEP_MS ? Math.max(wake, s.end) : wake), 0);
 }

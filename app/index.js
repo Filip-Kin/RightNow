@@ -53,6 +53,9 @@ if (Platform.OS === "android") {
         const { flushFilled } = await import("./lib/filledHours");
         await flushFilled(); // ledger on disk before native re-reads it
       }
+      // The wake-up time must be on disk before native re-reads it.
+      const { writeReminderState } = await import("./lib/hourlyReminder");
+      writeReminderState();
       // Recompute/cancel the posted notification against the (now sleep-filled) ledger.
       try { await NativeModules.QuickLog?.refreshNotification?.(); } catch { /* older native */ }
     } catch (e) {

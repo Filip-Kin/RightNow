@@ -46,13 +46,15 @@ object WearBridge {
   }
 
   // The hourly trigger: the watch posts its own local notification on this change.
-  // Carries the shared filled-ledger (JSON of "date|hour" keys) + the catch-up cap so
-  // the watch computes the same pending set the phone overlay + app do. The ts forces
-  // the DataItem to change even when the ledger content is identical hour-to-hour.
-  fun putPrompt(ctx: Context, filledJson: String, cap: Int) {
+  // Carries the shared filled-ledger (JSON of "date|hour" keys), the catch-up cap and
+  // the last wake-up time so the watch computes the same pending set the phone overlay
+  // and app do. The ts forces the DataItem to change even when the ledger content is
+  // identical hour-to-hour.
+  fun putPrompt(ctx: Context, filledJson: String, cap: Int, wakeMs: Long) {
     val req = PutDataMapRequest.create("/rightnow/prompt")
     req.dataMap.putString("filled", filledJson)
     req.dataMap.putInt("cap", cap)
+    req.dataMap.putLong("wakeMs", wakeMs)
     req.dataMap.putLong("ts", System.currentTimeMillis())
     val r = req.asPutDataRequest()
     r.setUrgent()

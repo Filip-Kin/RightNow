@@ -10,7 +10,7 @@
 import { useEffect, useState } from "react";
 import { getDEK } from "./auth";
 import { getConfig } from "./config";
-import { markFilled, getToAsk } from "./filledHours";
+import { markFilled, elapsedUnfilled } from "./filledHours";
 import {
   fillTransit, clearTransit, getTransitCells, transitCellAt, importEntries,
 } from "./entries";
@@ -186,7 +186,8 @@ function holdForwardGap(now: number, deltaMin: number): void {
 function blendForward(now: number, deltaMin: number): void {
   const count = Math.max(1, Math.round(deltaMin / 60));
   // Candidate skipped hours: the most-recent unfilled, fully-elapsed local hours.
-  const unfilled = getToAsk(now, count + 2).slice(-count);
+  // No wake-up floor: a skipped hour is usually in the night, before it.
+  const unfilled = elapsedUnfilled(now, count + 2).slice(-count);
   for (const { date, hour } of unfilled) {
     const next = transitCellAt(date, hour + 1 > 23 ? 0 : hour + 1); // best-effort neighbor
     if (next && getDEK()) {

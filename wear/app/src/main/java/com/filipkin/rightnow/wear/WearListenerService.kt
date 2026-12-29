@@ -19,7 +19,7 @@ class WearListenerService : WearableListenerService() {
           "/rightnow/taxonomy" -> StateCache.writeTaxonomy(this, map.getString("json") ?: "")
           "/rightnow/reminder" -> StateCache.writeReminder(this, map.getString("json") ?: "")
           "/rightnow/prompt" -> {
-            StateCache.writePrompt(this, map.getString("filled") ?: "{}", map.getInt("cap", 24))
+            StateCache.writePrompt(this, map.getString("filled") ?: "{}", map.getInt("cap", 24), map.getLong("wakeMs", 0L))
             PromptNotifier.show(this)
           }
           // The prompt was answered on the phone -> clear our notification too.

@@ -9,7 +9,8 @@ import ProgressIndicator from "@/components/ProgressIndicator";
 import { useFocusEffect, useRouter } from "expo-router";
 import { getEntry, setEntry, setTransitEntry, useStoreLoaded, seedFilledFromStore } from "@/lib/entries";
 import { isTransitActive } from "@/lib/timezone";
-import { getToAsk, useToAsk, type HourSlot } from "@/lib/filledHours";
+import { getToAsk, type HourSlot } from "@/lib/filledHours";
+import { useToAsk } from "@/lib/useToAsk";
 import { getDEK, useAuth } from "@/lib/auth";
 import { ScreenContainer } from "@/components/ScreenContainer";
 import { useActivities } from "@/lib/activities";
@@ -91,7 +92,7 @@ export default function Index() {
   useEffect(() => {
     if (!ready) return;
     seedFilledFromStore(); // union this device's logged hours into the ledger first
-    queueRef.current = getToAsk(Date.now(), config.catchUpWindowHours);
+    queueRef.current = getToAsk(Date.now(), config.catchUpWindowHours, config.lastWakeMs);
     setCursor(0);
     forceRender((n) => n + 1);
   }, [ready, focusKey, config.catchUpWindowHours]);

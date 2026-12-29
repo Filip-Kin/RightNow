@@ -14,15 +14,17 @@ object StateCache {
   fun writeReminder(ctx: Context, json: String) { try { f(ctx, "reminder.json").writeText(json) } catch (e: Exception) {} }
 
   // The hourly prompt now carries the shared filled-ledger (JSON of "date|hour" keys)
-  // + the catch-up cap, so the watch asks for exactly the hours still open.
-  fun writePrompt(ctx: Context, filledJson: String, cap: Int) {
+  // + the catch-up cap and last wake-up time, so the watch asks for exactly the hours
+  // still open.
+  fun writePrompt(ctx: Context, filledJson: String, cap: Int, wakeMs: Long) {
     try {
       f(ctx, "filled.json").writeText(filledJson)
-      f(ctx, "prompt.json").writeText(JSONObject().put("cap", cap).toString())
+      f(ctx, "prompt.json").writeText(JSONObject().put("cap", cap).put("wakeMs", wakeMs).toString())
     } catch (e: Exception) {}
   }
 
   fun readCap(ctx: Context): Int = readJson(ctx, "prompt.json")?.optInt("cap", 24) ?: 24
+  fun readWakeMs(ctx: Context): Long = readJson(ctx, "prompt.json")?.optLong("wakeMs", 0L) ?: 0L
 
   fun filledKeys(ctx: Context): Set<String> = try {
     val x = f(ctx, "filled.json")

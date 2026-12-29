@@ -7,7 +7,7 @@
 // of an hour the moment it's filled - no key needed, it's only timing metadata
 // (already exposed to the server via cell_ids, and this file never leaves the
 // device). All three then ask the same question: "which fully-elapsed hours in the
-// last `windowHours` are NOT in this ledger?".
+// last `windowHours`, and since wake-up (see floorMs), are NOT in this ledger?".
 //
 // The ledger is APPEND-and-age-trim only: a fill adds a key; the only removals are
 // the 25h age-trim and an explicit clear (an hour blanked to no activity/feeling).
@@ -21,9 +21,6 @@
 // native Kotlin overlay reads/writes the exact same path + format: a JSON object
 // mapping "YYYY-M-D|H" -> the hour-block's start epoch ms (the value is only used for
 // the age-trim).
-import { useEffect, useState } from "react";
-import { useDate } from "./time";
-
 // expo-file-system is loaded lazily (it pulls in react-native, which the unit-test
 // runner can't parse). On-device Metro resolves the dynamic import fine.
 type FileMod = typeof import("expo-file-system");
@@ -177,12 +174,10 @@ export function trimFilled(now: number = Date.now()): void {
   }
 }
 
-/**
- * The fully-elapsed hours within the last `windowHours` that aren't in the ledger,
- * oldest first. A block [t, t+1h) counts only once it has fully elapsed, so the
- * in-progress hour is never demanded. This is what every surface asks for.
- */
-export function getToAsk(now: number, windowHours: number): HourSlot[] {
+/** The fully-elapsed hours within the last `windowHours` that aren't in the ledger,
+ *  oldest first, with no wake-up floor. A block [t, t+1h) counts only once it has
+ *  fully elapsed, so the in-progress hour is never included. */
+export function elapsedUnfilled(now: number, windowHours: number): HourSlot[] {
   const hourStart = new Date(now);
   hourStart.setMinutes(0, 0, 0); // start of the current (in-progress) hour
   const out: HourSlot[] = [];
@@ -194,19 +189,43 @@ export function getToAsk(now: number, windowHours: number): HourSlot[] {
   return out;
 }
 
+/**
+ * The earliest block start the hourly prompt asks for: the latest of `capHours`
+ * ago and the hour of waking up. `wakeMs` counts as today's wake-up when it is
+ * after the midnight before the most recent 06:00; without it the floor is that
+ * 06:00.
+ *
+ * Mirrored by floorMs in plugins/withQuickLogOverlay.js (phone Kotlin) and
+ * wear/.../QuickLogActivity.kt (watch Kotlin). Change all three together.
+ */
+export function floorMs(now: number, capHours: number, wakeMs: number): number {
+  const hourStart = new Date(now);
+  hourStart.setMinutes(0, 0, 0);
+  const capStart = hourStart.getTime() - capHours * HOUR_MS;
+  // Calendar fields, not ms arithmetic, so DST days stay right.
+  const six = new Date(now);
+  six.setHours(6, 0, 0, 0);
+  if (six.getTime() > now) six.setDate(six.getDate() - 1);
+  let floor = six.getTime();
+  if (wakeMs > six.getTime() - 6 * HOUR_MS && wakeMs <= now) {
+    const wakeHour = new Date(wakeMs);
+    wakeHour.setMinutes(0, 0, 0);
+    floor = wakeHour.getTime();
+  }
+  return Math.max(capStart, floor);
+}
+
+/**
+ * What every surface asks for: the elapsed, unfilled hours starting at or after
+ * floorMs, oldest first.
+ */
+export function getToAsk(now: number, windowHours: number, wakeMs: number): HourSlot[] {
+  const floor = floorMs(now, windowHours, wakeMs);
+  return elapsedUnfilled(now, windowHours).filter((s) => slotMs(s.date, s.hour) >= floor);
+}
+
 /** Test-only: reset the in-memory ledger without touching disk. */
 export function __resetForTest(): void {
   filled = {};
   loaded = true;
-}
-
-/** Reactive to-ask list; re-evaluates each hour and whenever the ledger changes. */
-export function useToAsk(windowHours: number): HourSlot[] {
-  const now = useDate("hourly");
-  const [, force] = useState(0);
-  useEffect(() => {
-    loadFilled();
-    return subscribeFilled(() => force((n) => n + 1));
-  }, []);
-  return getToAsk(now.getTime(), windowHours);
 }

@@ -88,7 +88,7 @@ mock.module("expo-background-fetch", () => ({
 mock.module("expo-file-system", () => ({ File: class { exists = false; }, Paths: { document: "" } }));
 mock.module("react-native", () => ({ NativeModules: {}, Platform: { OS: "android" } }));
 mock.module("./time", () => ({ useDate: () => new Date() }));
-mock.module("./config", () => ({ getConfig: () => undefined }));
+mock.module("./config", () => ({ getConfig: () => undefined, subscribeConfig: () => () => {} }));
 mock.module("@/components/Icon", () => ({ Icon: () => null, VerySadIcon: () => null }));
 
 const { cellId, configCellId, deriveFromRecoveryCode, noteCellId, normalizeRecoveryCode, openEntry, openNote, sealNote, wrapDEK } = await import("./crypto");

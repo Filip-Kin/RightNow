@@ -4,8 +4,8 @@
 // an AlarmManager fires each hour and posts a notification whose TAP starts the
 // draw-over overlay Service directly (no activity launch, so the user's foreground
 // app never loses focus). This JS module owns the *state* the native side reads:
-//   - quicklog-reminder.json: { enabled, cap } - just whether the nudge is on and how
-//     far back to catch up. The "which hours still need filling" decision now comes
+//   - quicklog-reminder.json: { enabled, cap, wakeMs } - whether the nudge is on, how
+//     far back to catch up, and when the last sleep ended. The "which hours still need filling" decision now comes
 //     from the shared quicklog-filled.json ledger (see lib/filledHours), which this
 //     module refreshes from the encrypted store (seedFilledFromStore) on app open /
 //     foreground / after each entry change, so the overlay never re-asks a filled hour.
@@ -17,7 +17,7 @@ import * as BackgroundFetch from "expo-background-fetch";
 import * as TaskManager from "expo-task-manager";
 import { File, Paths } from "expo-file-system";
 import { NativeModules, Platform } from "react-native";
-import { getConfig } from "./config";
+import { getConfig, subscribeConfig } from "./config";
 import { subscribeEntries, seedFilledFromStore, loadStore, flushPending } from "./entries";
 import { trimFilled } from "./filledHours";
 
@@ -57,7 +57,7 @@ export function reminderBody(streak: number): string {
     : "What are you doing right now? Tap to log this hour.";
 }
 
-interface ReminderState { enabled: boolean; cap: number }
+interface ReminderState { enabled: boolean; cap: number; wakeMs: number }
 
 function writeReminder(state: ReminderState): void {
   try {
@@ -67,6 +67,16 @@ function writeReminder(state: ReminderState): void {
     // Mirror to the watch so it knows enable-state + the pending-hour baseline.
     void QuickLog?.pushReminder(JSON.stringify(state));
   } catch { /* best-effort */ }
+}
+
+/** Write the reminder-state file from the current config. */
+export function writeReminderState(): void {
+  const cfg = getConfig();
+  writeReminder({
+    enabled: !!cfg?.hourlyReminderEnabled,
+    cap: cfg?.catchUpWindowHours ?? DEFAULT_CAP,
+    wakeMs: cfg?.lastWakeMs ?? 0,
+  });
 }
 
 /** Whether the OS overlay (draw-over-apps) permission is granted. */
@@ -120,11 +130,8 @@ export async function refreshHourlyReminder(now: number = Date.now()): Promise<v
   refreshing = true;
   try {
     const cfg = getConfig();
-    const enabled = !!cfg?.hourlyReminderEnabled;
-    const cap = cfg?.catchUpWindowHours ?? DEFAULT_CAP;
-
-    if (!enabled) {
-      writeReminder({ enabled: false, cap });
+    if (!cfg?.hourlyReminderEnabled) {
+      writeReminderState();
       await QuickLog?.disarm().catch(() => {});
       await registerTask(); // the sync safety-net runs with the nudge off too
       return;
@@ -135,7 +142,7 @@ export async function refreshHourlyReminder(now: number = Date.now()): Promise<v
     await loadStore();
     seedFilledFromStore(now);
     trimFilled(now);
-    writeReminder({ enabled: true, cap });
+    writeReminderState();
     await QuickLog?.arm().catch(() => {});
     // The ledger may have just changed (a sleep-fill / a logged hour) - re-evaluate
     // the live notification so it drops filled hours instead of showing a stale count.
@@ -153,4 +160,16 @@ subscribeEntries(() => {
   if (!getConfig()?.hourlyReminderEnabled) return;
   if (debounce) clearTimeout(debounce);
   debounce = setTimeout(() => void refreshHourlyReminder(), 800);
+});
+
+// A new wake-up time changes what is pending. Written directly, not through
+// refreshHourlyReminder, which drops a call made while one is already running.
+let seenWakeMs = getConfig()?.lastWakeMs;
+subscribeConfig((cfg) => {
+  const first = seenWakeMs === undefined; // the initial config load
+  if (cfg.lastWakeMs === seenWakeMs) return;
+  seenWakeMs = cfg.lastWakeMs;
+  if (first) return;
+  writeReminderState();
+  void QuickLog?.refreshNotification().catch((e) => console.error("[reminder] refresh failed:", e));
 });

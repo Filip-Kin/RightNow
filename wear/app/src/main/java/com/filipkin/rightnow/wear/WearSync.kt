@@ -24,7 +24,7 @@ object WearSync {
                 when (path) {
                   "/rightnow/taxonomy" -> map.getString("json")?.let { StateCache.writeTaxonomy(ctx, it) }
                   "/rightnow/reminder" -> map.getString("json")?.let { StateCache.writeReminder(ctx, it) }
-                  "/rightnow/prompt" -> StateCache.writePrompt(ctx, map.getString("filled") ?: "{}", map.getInt("cap", 24))
+                  "/rightnow/prompt" -> StateCache.writePrompt(ctx, map.getString("filled") ?: "{}", map.getInt("cap", 24), map.getLong("wakeMs", 0L))
                 }
               }
             } finally {

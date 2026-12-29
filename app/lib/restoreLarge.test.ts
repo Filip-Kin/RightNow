@@ -70,7 +70,7 @@ test("35k-entry restore finishes fast, in one flush, with bounded memory", async
   expect(heapMB).toBeLessThan(200);
   expect(ms).toBeLessThan(15_000);
   // Only the recent hours land in the "what to ask" ledger.
-  expect(filledMod.getToAsk(Date.now(), 24).length).toBe(0);
+  expect(filledMod.elapsedUnfilled(Date.now(), 24).length).toBe(0);
 });
 
 test("restoring the same backup again writes and pushes nothing", async () => {

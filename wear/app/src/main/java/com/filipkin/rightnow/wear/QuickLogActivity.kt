@@ -210,13 +210,35 @@ class QuickLogActivity : ComponentActivity() {
     }
   }
 
-  // Pending hours oldest->newest, from the shared filled-ledger the phone pushed:
-  // the fully-elapsed hours in the last `cap` that aren't filled. Same computation as
-  // the phone overlay's pendingSlots + the app's getToAsk. Min 1 so a tap logs the
+  // Mirrors floorMs in app/lib/filledHours.ts: the earliest block start to ask for.
+  private fun floorMs(now: Long, capHours: Int, wakeMs: Long): Long {
+    val hourMs = 3600000L
+    val hourStart = Calendar.getInstance()
+    hourStart.timeInMillis = now
+    hourStart.set(Calendar.MINUTE, 0); hourStart.set(Calendar.SECOND, 0); hourStart.set(Calendar.MILLISECOND, 0)
+    val capStart = hourStart.timeInMillis - capHours * hourMs
+    val six = Calendar.getInstance()
+    six.timeInMillis = now
+    six.set(Calendar.HOUR_OF_DAY, 6); six.set(Calendar.MINUTE, 0); six.set(Calendar.SECOND, 0); six.set(Calendar.MILLISECOND, 0)
+    if (six.timeInMillis > now) six.add(Calendar.DAY_OF_MONTH, -1)
+    var floor = six.timeInMillis
+    if (wakeMs > six.timeInMillis - 6 * hourMs && wakeMs <= now) {
+      val wakeHour = Calendar.getInstance()
+      wakeHour.timeInMillis = wakeMs
+      wakeHour.set(Calendar.MINUTE, 0); wakeHour.set(Calendar.SECOND, 0); wakeHour.set(Calendar.MILLISECOND, 0)
+      floor = wakeHour.timeInMillis
+    }
+    return Math.max(capStart, floor)
+  }
+
+  // Pending hours oldest->newest, from the shared filled-ledger the phone pushed.
+  // Mirrors getToAsk in app/lib/filledHours.ts (and the phone's pendingSlots): the
+  // fully-elapsed hours from floorMs on that aren't filled. Min 1 so a tap logs the
   // current hour even when the ledger says everything's caught up.
   private fun buildPending(): List<PendingHour> {
     val cap = StateCache.readCap(this)
     val filled = StateCache.filledKeys(this)
+    val floor = floorMs(System.currentTimeMillis(), cap, StateCache.readWakeMs(this))
     val list = ArrayList<PendingHour>()
     for (i in cap downTo 1) {
       val c = Calendar.getInstance()
@@ -224,7 +246,7 @@ class QuickLogActivity : ComponentActivity() {
       c.set(Calendar.MINUTE, 0); c.set(Calendar.SECOND, 0); c.set(Calendar.MILLISECOND, 0)
       val date = "" + c.get(Calendar.YEAR) + "-" + (c.get(Calendar.MONTH) + 1) + "-" + c.get(Calendar.DAY_OF_MONTH)
       val hour = c.get(Calendar.HOUR_OF_DAY)
-      if (!filled.contains(date + "|" + hour)) list.add(PendingHour(date, hour))
+      if (c.timeInMillis >= floor && !filled.contains(date + "|" + hour)) list.add(PendingHour(date, hour))
     }
     if (list.isEmpty()) {
       val c = Calendar.getInstance()

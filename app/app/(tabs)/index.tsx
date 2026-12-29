@@ -6,7 +6,7 @@ import { useConfig } from "@/lib/config";
 import { sync, seedFilledFromStore, useEntries, useStoreLoaded } from "@/lib/entries";
 import { incompleteDayCount } from "@/lib/catchup";
 import { useActivities } from "@/lib/activities";
-import { useToAsk } from "@/lib/filledHours";
+import { useToAsk } from "@/lib/useToAsk";
 import { useTzStatus } from "@/lib/timezone";
 import { useAuth } from "@/lib/auth";
 import {

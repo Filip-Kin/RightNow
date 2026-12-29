@@ -55,6 +55,7 @@ object QuickLogScheduler {
 
   fun isEnabled(ctx: Context): Boolean = reminder(ctx)?.optBoolean("enabled", false) ?: false
   fun capFor(ctx: Context): Int = reminder(ctx)?.optInt("cap", 24) ?: 24
+  fun wakeFor(ctx: Context): Long = reminder(ctx)?.optLong("wakeMs", 0L) ?: 0L
 
   // #region shared filled-ledger (the cross-surface "what to ask" source of truth)
   private fun filledFile(ctx: Context) = File(ctx.filesDir, "quicklog-filled.json")
@@ -76,17 +77,39 @@ object QuickLogScheduler {
   fun dateHourKey(c: Calendar): String =
     "" + c.get(Calendar.YEAR) + "-" + (c.get(Calendar.MONTH) + 1) + "-" + c.get(Calendar.DAY_OF_MONTH) + "|" + c.get(Calendar.HOUR_OF_DAY)
 
-  // The fully-elapsed hour-blocks within the last cap hours not in the ledger,
-  // oldest first. Same computation as the app's getToAsk + the watch's buildPending.
+  // Mirrors floorMs in app/lib/filledHours.ts: the earliest block start to ask for.
+  fun floorMs(now: Long, capHours: Int, wakeMs: Long): Long {
+    val hourMs = 3600000L
+    val hourStart = Calendar.getInstance()
+    hourStart.timeInMillis = now
+    hourStart.set(Calendar.MINUTE, 0); hourStart.set(Calendar.SECOND, 0); hourStart.set(Calendar.MILLISECOND, 0)
+    val capStart = hourStart.timeInMillis - capHours * hourMs
+    val six = Calendar.getInstance()
+    six.timeInMillis = now
+    six.set(Calendar.HOUR_OF_DAY, 6); six.set(Calendar.MINUTE, 0); six.set(Calendar.SECOND, 0); six.set(Calendar.MILLISECOND, 0)
+    if (six.timeInMillis > now) six.add(Calendar.DAY_OF_MONTH, -1)
+    var floor = six.timeInMillis
+    if (wakeMs > six.timeInMillis - 6 * hourMs && wakeMs <= now) {
+      val wakeHour = Calendar.getInstance()
+      wakeHour.timeInMillis = wakeMs
+      wakeHour.set(Calendar.MINUTE, 0); wakeHour.set(Calendar.SECOND, 0); wakeHour.set(Calendar.MILLISECOND, 0)
+      floor = wakeHour.timeInMillis
+    }
+    return Math.max(capStart, floor)
+  }
+
+  // Mirrors getToAsk in app/lib/filledHours.ts (and the watch's buildPending): the
+  // fully-elapsed hour-blocks from floorMs on that are not in the ledger, oldest first.
   fun pendingSlots(ctx: Context, cap: Int): List<Calendar> {
     val filled = filledKeys(ctx)
     val hourStart = Calendar.getInstance()
     hourStart.set(Calendar.MINUTE, 0); hourStart.set(Calendar.SECOND, 0); hourStart.set(Calendar.MILLISECOND, 0)
+    val floor = floorMs(System.currentTimeMillis(), cap, wakeFor(ctx))
     val out = ArrayList<Calendar>()
     for (i in cap downTo 1) {
       val c = hourStart.clone() as Calendar
       c.add(Calendar.HOUR_OF_DAY, -i)
-      if (!filled.contains(dateHourKey(c))) out.add(c)
+      if (c.timeInMillis >= floor && !filled.contains(dateHourKey(c))) out.add(c)
     }
     return out
   }
@@ -192,7 +215,7 @@ object QuickLogScheduler {
     try { NotificationManagerCompat.from(ctx).notify(NOTIF_ID, b.build()) } catch (e: Exception) {}
     // Trigger the watch prompt for this hour (WearBridge lives in withWearBridge).
     // Carries the shared filled-ledger so the watch computes the same pending set.
-    try { WearBridge.putPrompt(ctx, filledRaw(ctx), capFor(ctx)) } catch (e: Exception) {}
+    try { WearBridge.putPrompt(ctx, filledRaw(ctx), capFor(ctx), wakeFor(ctx)) } catch (e: Exception) {}
   }
 
   private fun isNotificationShowing(ctx: Context): Boolean {

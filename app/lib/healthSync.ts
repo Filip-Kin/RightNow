@@ -6,7 +6,7 @@
 import { ensureConfig } from "./config";
 import { getDEK } from "./auth";
 import { isHealthAvailable, hasSleepPermission, requestSleepPermission, readSleepSessions } from "./health";
-import { sleepHours } from "./sleepFill";
+import { sleepHours, latestWakeMs } from "./sleepFill";
 import { shouldAutoSync, type SyncSource } from "./healthSyncGate";
 import { fillHealthSleep } from "./entries";
 import { loadFilled } from "./filledHours";
@@ -71,6 +71,7 @@ export async function syncHealthSleep(now = Date.now(), opts: SyncOptions = {}):
         // eslint-disable-next-line no-console
         console.warn("[health] mapped", slots.length, "sleep hours,", filled, "newly filled");
       }
+      cfg.lastWakeMs = latestWakeMs(sessions);
       cfg.lastHealthSyncAt = now;
       cfg.lastHealthSyncError = null;
       return { ok: true, filled };
