@@ -29,6 +29,12 @@ function confirmRemove(name: string): Promise<boolean> {
   ]));
 }
 
+/** "From YYYY-MM-DD", with a non-breaking space and hyphens so a narrow row
+ *  moves it to the next line whole. */
+function fromLabel(date: string): string {
+  return `From ${date.replace(/-(\d)(?!\d)/g, "-0$1")}`.replace(/ /g, "\u00a0").replace(/-/g, "\u2011");
+}
+
 /** The app's name if the text is a connect code, else null. */
 function connectName(text: string): string | null {
   try { return parseConnectString(text).name; } catch { return null; }
@@ -207,7 +213,7 @@ export default function ConnectedApps() {
                 <View key={a.id} style={styles.appRow}>
                   <View style={styles.appText}>
                     <Text style={styles.appName}>{a.name}</Text>
-                    <Text style={styles.meta}>{fieldsLabel(a.scope)}{a.scope.fromDate ? ` · From ${a.scope.fromDate.replace(/-(\d)(?!\d)/g, "-0$1")}` : ""}</Text>
+                    <Text style={styles.meta}>{fieldsLabel(a.scope)}{a.scope.fromDate ? ` · ${fromLabel(a.scope.fromDate)}` : ""}</Text>
                     <Text style={styles.meta}>{lastRead(a.lastPullAt)}</Text>
                     {sending(a) ? <Text style={styles.meta}>{sending(a)}</Text> : null}
                     {failure(a) ? <Text style={styles.rowError}>{failure(a)}</Text> : null}
