@@ -60,7 +60,7 @@ export function parseStartDate(text: string): string | null {
 }
 
 export function fieldsLabel(scope: GrantScope): string {
-    return ["Activity", scope.feeling && "Feeling", scope.notes && "Notes"].filter(Boolean).join(", ");
+    return ["Activity and sleep", scope.feeling && "Feeling", scope.notes && "Notes"].filter(Boolean).join(", ");
 }
 
 // #region which changes a grant gets

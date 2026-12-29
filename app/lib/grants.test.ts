@@ -80,6 +80,6 @@ test("start date and field labels", () => {
     expect(parseStartDate(" 2026-01-05 ")).toBe("2026-1-5");
     expect(parseStartDate("2026-2-30")).toBeNull();
     expect(parseStartDate("January")).toBeNull();
-    expect(fieldsLabel(scope({ feeling: true, notes: true }))).toBe("Activity, Feeling, Notes");
-    expect(fieldsLabel(scope())).toBe("Activity");
+    expect(fieldsLabel(scope({ feeling: true, notes: true }))).toBe("Activity and sleep, Feeling, Notes");
+    expect(fieldsLabel(scope())).toBe("Activity and sleep");
 });

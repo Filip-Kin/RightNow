@@ -177,7 +177,7 @@ export default function ConnectedApps() {
               </TouchableOpacity>
 
               <Text style={styles.label}>Shared fields</Text>
-              {toggle("Activity", true)}
+              {toggle("Activity and sleep", true)}
               {toggle("Feeling", feeling, setFeeling)}
               {toggle("Notes", notes, setNotes)}
 
