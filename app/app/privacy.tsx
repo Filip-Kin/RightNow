@@ -36,7 +36,7 @@ const SECTIONS: { heading: string; body: string }[] = [
   {
     heading: "Health Connect (sleep)",
     body:
-      "If you enable Sleep auto-fill on Android, the app reads your sleep sessions from Health Connect on your device to mark your sleeping hours. That sleep information is used only on your device to create sleep entries, which are end-to-end encrypted like everything else before any sync. We do not transmit your Health Connect data in readable form, do not share it with anyone, and never use it for advertising. You can revoke this access at any time in Health Connect or Android settings. Our use of Health Connect complies with the Health Connect Permissions policy and Google Play's User Data and Limited Use requirements.",
+      "If you enable Sleep auto-fill on Android, the app reads your sleep sessions from Health Connect on your device to mark your sleeping hours. That sleep information is used only on your device to create sleep entries, which are end-to-end encrypted like everything else before any sync. We do not transmit your Health Connect data in readable form. Sleep entries created from it are shared only with apps you choose to connect, as part of your entries, encrypted to that app's key. We never use your Health Connect data for advertising. You can revoke this access at any time in Health Connect or Android settings. Our use of Health Connect complies with the Health Connect Permissions policy and Google Play's User Data and Limited Use requirements.",
   },
   {
     heading: "Technical data",

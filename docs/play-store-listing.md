@@ -67,7 +67,7 @@ Data types to declare:
 | Type | Collected? | Shared? | Purpose | Notes |
 |------|-----------|---------|---------|-------|
 | Personal info → **Email address** | Yes (required) | No | Account management | Required at signup; used only to let you sign in |
-| Health & fitness → **Health info** (sleep) | Yes | No | App functionality | Read from Health Connect on-device; stored only as end-to-end-encrypted entries |
+| Health & fitness → **Health info** (sleep) | Yes | No | App functionality | Read from Health Connect on-device; stored only as end-to-end-encrypted entries. Goes to another app only when the user connects it |
 
 Notes you can add in the free-text: "All logged data (hours, activities, moods, notes, and any
 Health Connect sleep) is end-to-end encrypted on the device before syncing; the server stores only
@@ -89,8 +89,9 @@ declaration:
 - Does your app access health data via Health Connect? **Yes.**
 - Which data types: **Sleep** (and historical sleep).
 - Purpose: "Auto-fill the user's sleeping hours in their personal time tracker, on-device. Sleep
-  data is converted to entries that are end-to-end encrypted before any sync; it is never shared
-  and never used for advertising."
+  data is converted to entries that are end-to-end encrypted before any sync. Entries are shared
+  only with apps the user chooses to connect, encrypted to that app's key, and never used for
+  advertising."
 - Confirm compliance with the **Health Connect Permissions policy** and link the privacy policy
   (`https://rightnow.filipkin.com/privacy`, which has a dedicated Health Connect section).
 
