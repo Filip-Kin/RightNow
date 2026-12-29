@@ -26,7 +26,7 @@ const SECTIONS: { heading: string; body: string }[] = [
   {
     heading: "Your entries, notes, and activities",
     body:
-      "These are encrypted on your device (XChaCha20-Poly1305) before syncing. The server receives only ciphertext and an HMAC-based cell identifier it cannot interpret - it never learns the date, hour, activity, mood, or text of anything you log. This data is used solely to sync your information across your own devices.",
+      "These are encrypted on your device (XChaCha20-Poly1305) before syncing. The server receives only ciphertext and an HMAC-based cell identifier it cannot interpret - it never learns the date, hour, activity, mood, or text of anything you log. This data is used to sync your information across your own devices and, if you connect an app, to give that app the copy described under Connected apps.",
   },
   {
     heading: "Connected apps",

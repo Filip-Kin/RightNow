@@ -11,7 +11,7 @@ const SECTIONS: [string, string][] = [
     ["Account credentials",
         "When you create an account you receive a recovery code generated on your device. You may optionally add an email and password as a backup way to sign in. We never receive your password or recovery code - the app sends only a non-reversible token derived from them, and your encryption key is stored wrapped by a key that only you hold. If you add an email, we store it so you can sign in with it."],
     ["Your entries, notes, and activities",
-        "These are encrypted on your device (XChaCha20-Poly1305) before syncing. The server receives only ciphertext and an HMAC-based cell identifier it cannot interpret - it never learns the date, hour, activity, mood, or text of anything you log. This data is used solely to sync your information across your own devices."],
+        "These are encrypted on your device (XChaCha20-Poly1305) before syncing. The server receives only ciphertext and an HMAC-based cell identifier it cannot interpret - it never learns the date, hour, activity, mood, or text of anything you log. This data is used to sync your information across your own devices and, if you connect an app, to give that app the copy described under Connected apps."],
     ["Connected apps",
         "You can connect another app to read a copy of your data. It receives only the fields you choose, from the start date you choose, encrypted on your device to that app's key. Our server stores and passes on that copy and cannot read it. The app you connect can. Removing it deletes its copy from our server; data it has already read stays with it."],
     ["Health Connect (sleep)",
